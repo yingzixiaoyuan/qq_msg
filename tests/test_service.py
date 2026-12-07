@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 
 from aiohttp import web
 
-from sender.app import _ReplyInbox
 from sender.commands import Command, CommandRouter, HelpCommand, PingCommand
 from sender.models import TargetType
 from sender.qq_events import parse_dispatch
@@ -30,18 +29,7 @@ def test_new_command_dispatch_and_help_share_registration():
     assert "/echo  示例指令" in router.create_reply(help_event, now + timedelta(seconds=1)).content
 
 
-async def test_replayed_event_stays_deduplicated_after_cooldown():
-    router = CommandRouter((PingCommand(),))
-    event = parse_dispatch(message(TargetType.GROUP, "group", "/ping", seq=2))
-    reply = router.create_reply(event, datetime.now(UTC))
-    inbox = _ReplyInbox()
-    inbox.offer(reply, clock=10)
-    assert inbox.queue.get_nowait() is reply
-    inbox.offer(reply, clock=41)
-    assert inbox.queue.empty()
-
-
-async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock, tmp_path):
+async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock, tmp_path, unused_tcp_port):
     posts = []
     closed = asyncio.Event()
 
@@ -78,7 +66,8 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
     config = tmp_path / "mock.env"
     config.write_text(
         f"QQ_APP_ID={settings.qq_app_id}\nQQ_APP_SECRET={settings.qq_app_secret}\n"
-        f"QQ_API_BASE_URL={settings.qq_api_base_url}\n"
+        f"QQ_API_BASE_URL={settings.qq_api_base_url}\nSENDER_PORT={unused_tcp_port}\n"
+        f"SENDER_DATA_DIR={tmp_path / 'state'}\nSENDER_API_TOKEN=mock-local-token\n"
     )
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "sender", "serve", "--env-file", str(config),

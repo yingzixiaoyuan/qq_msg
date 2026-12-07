@@ -57,7 +57,7 @@ def classify_send_response(
 ) -> SendResult:
     source = body if body is not None else {}
     trace = _safe_identifier(source.get("trace_id")) or _safe_identifier(headers.get("X-Tps-trace-ID"))
-    raw_code = source.get("err_code")
+    raw_code = source.get("err_code", source.get("code"))
     if isinstance(raw_code, str) and re.fullmatch(r"-?[0-9]{1,10}", raw_code):
         raw_code = int(raw_code)
     code = raw_code if type(raw_code) is int else None

@@ -1,6 +1,8 @@
 # Sender
 
-Sender 使用 Python 和 `aiohttp` 直连 QQ 机器人 OpenAPI v2 与 WebSocket。`sender serve` 在前台处理单聊和群 @ 的 `/ping`、`/help`，`sender probe` 用于协议联调。本地 HTTP 通知和 SQLite 发送队列属于 M3。参见[需求](doc/requirements.md)、[技术设计](doc/design.md)、[M1 实施记录](doc/m1-status.md)和 [M2 实施记录](doc/m2-status.md)。
+Sender 使用 Python 和 `aiohttp` 直连 QQ 机器人 OpenAPI v2 与 WebSocket。服务处理单聊和群 @ 的 `/ping`、`/help`，通过本地 HTTP 接收主动文本通知，使用 SQLite 保存绑定、发送队列和结果。
+
+参见[需求](doc/requirements.md)、[技术设计](doc/design.md)和[首版交付记录](doc/delivery-status.md)。
 
 ## 安装与离线测试
 
@@ -10,31 +12,58 @@ Sender 使用 Python 和 `aiohttp` 直连 QQ 机器人 OpenAPI v2 与 WebSocket�
 conda env create -f environment.yml
 conda run -n sender python -m pip install -r requirements.lock.txt
 conda run -n sender python -m pip install --no-deps --no-build-isolation -e .
-conda run -n sender sender probe --help
+conda run -n sender sender --help
 conda run -n sender python -m pytest -q -W error
 ```
 
-测试只使用本地回环模拟服务和假凭证，不需要配置 QQ 账号。`python -m sender probe` 与 `sender probe` 等效。
+测试使用本地回环模拟服务和假凭证。`python -m sender` 和 `sender` 使用同一命令行入口。
 
 ## 凭证配置
 
-项目已有 `.envrc`，可用 `direnv` 导出凭证。若文件只含简单的变量赋值（可带 `export`），`sender probe` 和 `sender serve` 都可通过 `--env-file .envrc` 直接读取配置。其他环境可参考 [.env.example](.env.example) 配置。
+在 `.envrc` 配置 `QQ_APP_ID`、`QQ_APP_SECRET` 和 `SENDER_API_TOKEN`。后者是本机 HTTP 密钥，可用 `openssl rand -hex 32` 生成。已有 `.envrc` 时，在原文件中补齐缺项。[配置示例](.env.example)
 
-- 进程环境优先于配置文件；同一来源内，`QQ_APP_ID` / `QQ_APP_SECRET` 优先于旧名 `AppID` / `AppSecret`。
-- 不传 `--env-file` 时只读取当前目录的 `.env`（若存在），不自动读取 `.envrc`。
-- 真号联调使用默认 QQ API 地址。只有本地回环 mock 可以使用 HTTP，且请使用假凭证。M1 不需要 `SENDER_API_TOKEN`。
+- 配置文件支持简单赋值和 `export`。进程环境优先于配置文件，同一来源内 `QQ_APP_ID` / `QQ_APP_SECRET` 优先于 `AppID` / `AppSecret`。
+- `make start` 默认读取 `.envrc`。直接运行 `sender` 时，用 `--env-file` 指定文件。省略该参数时只尝试读取当前目录的 `.env`。
+- `serve` 需要三项凭证。`status`、`targets`、`send` 和 `message get` 只读取本地 API 密钥和端口。`probe` 只需要 QQ 凭证。
+- 本地接口固定监听 `127.0.0.1`，默认端口 `8765`。`SENDER_DATA_DIR` 默认是 `~/.local/share/sender`，数据库和日志分别位于其中的 `sender.db`、`logs/sender.log`。
 
-## 前台运行机器人
-
-在项目根目录执行 `make start`，使用 Conda `sender` 环境和 `.envrc` 启动。可通过 `SENDER_ENV_FILE` 指定其他配置文件。
-
-真号联调先用下文的只读探测获取已授权的测试会话指纹，等同一机器人的探测或服务退出后再启动。将 `TEST_C2C` 和 `TEST_GROUP` 设为对应会话指纹。
+## 启动与验收
 
 ```sh
-make start ARGS="--target $TEST_C2C --target $TEST_GROUP"
+make start
 ```
 
-日志出现 `state=ready` 后，在测试单聊输入 `/ping` 或 `/help`，或在测试群 @ 机器人并输入相同指令。每个会话有 30 秒冷却，测试同一会话的第二条指令时请间隔至少 30 秒。通过标准错误查看连接状态及发送结果，按 Ctrl+C 停止服务。
+在项目根目录执行。`make` 会激活 Conda `sender` 环境。用 `make start SENDER_ENV_FILE=/path/to/sender.env` 指定其他配置，按 Ctrl+C 停止。启动前先结束同一机器人的探测和旧服务。
+
+1. 等待日志出现 `state=ready`。如需限定到授权的测试会话，先用下面的只读探测获取指纹，再用 `make start ARGS="--target $TEST_C2C --target $TEST_GROUP"` 启动。该参数同时限定 QQ 事件处理和发送。
+2. 在测试单聊发送 `/ping`，在测试群 @ 机器人并发送 `/ping`，确认两处分别收到 `pong`。未绑定会话的指令有 30 秒冷却，测试 `/help` 时在同一会话间隔至少 30 秒，或绑定后再测。
+3. 在另一个终端激活 `sender`，用下面的命令查询状态、绑定接收对象并提交一条测试通知。
+
+```sh
+conda activate sender
+sender --env-file .envrc status
+sender --env-file .envrc targets list --pending
+sender --env-file .envrc targets bind <单聊候选ID> --alias me
+sender --env-file .envrc targets bind <群聊候选ID> --alias ops_group
+sender --env-file .envrc send --target me --text '备份完成' --key backup-run-001
+sender --env-file .envrc message get <发送返回的任务ID>
+```
+
+将 `<…>` 替换为实际 ID。用 `targets list` 查看绑定，用 `targets disable me` 或 `targets enable me` 停用或启用接收对象。先退出服务再重启，确认绑定、发送记录和幂等结果仍可查询。
+
+### 调用方如何判断结果
+
+本机程序可向 `POST /v1/messages` 提交 `{"target":"me","text":"备份完成"}`，附上 `Content-Type: application/json`、`Authorization: Bearer <本地密钥>` 和 `Idempotency-Key: <业务任务唯一键>`。首次 `202` 表示已入队。使用同一个键和相同内容重试时返回原任务，用相同键提交不同内容返回 `409`。队列满时返回 `429`，重试时继续使用同一个键。其他接口见设计文档第 7 节。[HTTP 接口约定](doc/design.md#7-本地-http-api-与-cli-详细契约)
+
+通过 `GET /v1/messages/{id}` 查询最终状态。`sent` 表示 QQ 接口确认并返回平台消息 ID，`failed` 或 `expired` 可查看 `error_category` 和 `qq_err_code`。`unknown` 表示需要核对 QQ 会话里的实际投递情况，服务会停止自动重投。
+
+群 @ 回复使用本次 @ 消息的 `d.id` 作为 `msg_id`，并发送 `msg_seq=1`。群主动通知有独立权限。真号探测中，测试群的被动回复成功，主动发送返回 `40034105`，服务会将这个错误记录为 `failed` / `permission`。测试单聊的主动发送已在探测中通过。
+
+## 常驻和迁移
+
+使用本机进程管理器时，将项目目录设为工作目录，用 Conda `sender` 环境中 `sender` 的绝对路径执行 `sender serve --env-file /absolute/path/sender.env`。设置失败重启间隔和适当的重试上限，停止信号使用 `SIGTERM`，留出至少 15 秒。进程管理器可检查 `GET /health/live` 和 `GET /health/ready`，详细状态通过鉴权接口查询。退出期间可能错过新的 QQ 事件，本地队列只恢复已经入库的任务。
+
+迁移时停止旧服务，备份并复制 `sender.db`，若还存在 `sender.db-wal`、`sender.db-shm`，将配套文件一并复制。新机器重新安装 Conda 环境和项目，单独传输配置并更新 `SENDER_DATA_DIR`，使用同一 AppID 启动。若配置了 QQ 出口 IP 白名单，也要更新。核对绑定、任务和 `ready` 后再切换本机调用方。当前支持 SQLite v1，遇到不兼容版本会保留原库并报错。若要回退，先停止新实例，并保留新实例已接收的任务记录。
 
 ## 真实账号联调（仅在获得授权后执行）
 

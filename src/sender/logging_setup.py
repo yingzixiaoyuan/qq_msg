@@ -1,8 +1,11 @@
 import logging
 import re
 from collections import deque
+from contextlib import contextmanager
+from logging.handlers import RotatingFileHandler
 
 from .config import Settings
+from .models import ConfigError
 
 _AUTH_HEADER = re.compile(r'''(?i)(authorization["']?\s*:\s*["']?(?:bearer|qqbot)\s+)[^\s"',;}]+''')
 _SECRET_FIELD = re.compile(
@@ -32,11 +35,34 @@ class RedactingFormatter(logging.Formatter):
 
 
 def configure_logging(settings: Settings) -> RedactingFormatter:
-    formatter = RedactingFormatter(settings.qq_app_secret)
+    formatter = RedactingFormatter(settings.qq_app_secret, settings.local.api_token)
     handler = logging.StreamHandler()
     handler.setFormatter(formatter)
     logger = logging.getLogger("sender")
-    logger.handlers[:] = [handler]
+    for previous in logger.handlers[:]:
+        logger.removeHandler(previous)
+        previous.close()
+    logger.addHandler(handler)
     logger.setLevel(settings.log_level)
     logger.propagate = False
     return formatter
+
+
+@contextmanager
+def service_log(settings: Settings):
+    logger = logging.getLogger("sender")
+    try:
+        directory = settings.data_dir / "logs"
+        directory.mkdir(exist_ok=True, mode=0o700)
+        handler = RotatingFileHandler(directory / "sender.log", maxBytes=10 * 1024 * 1024,
+                                      backupCount=5, encoding="utf-8")
+    except OSError:
+        raise ConfigError("无法创建 Sender 日志文件") from None
+    formatter = next((h.formatter for h in logger.handlers if isinstance(h.formatter, RedactingFormatter)), None)
+    handler.setFormatter(formatter or RedactingFormatter(settings.qq_app_secret, settings.local.api_token))
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()

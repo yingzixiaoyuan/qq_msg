@@ -49,3 +49,16 @@ def test_redacts_formatted_logs():
     result = formatter.format(record)
     assert all(value not in result for value in ("app-shh", "local-shh", "new-access-token", "one-off", "another-one"))
     assert result.count("***") == 5
+
+
+def test_service_config_requires_key_and_bounds_values(tmp_path):
+    path = tmp_path / "config"
+    path.write_text("QQ_APP_ID=appid\nQQ_APP_SECRET=appsecret\nSENDER_OUTBOX_LIMIT=2\n")
+    with pytest.raises(ConfigError, match="SENDER_API_TOKEN"):
+        load_settings({}, env_file=path, require_service=True)
+    valid = load_settings({"SENDER_API_TOKEN": "secret-key"}, env_file=path, require_service=True)
+    assert valid.outbox_limit == 2 and valid.reply_reserve == 0
+    for key, value in (("SENDER_BIND_HOST", "0.0.0.0"), ("SENDER_PORT", "65536"), ("SENDER_REPLY_RESERVE", "2"),
+                       ("SENDER_MESSAGE_TTL_SECONDS", "604801"), ("SENDER_GLOBAL_SEND_INTERVAL_SEC", "nan")):
+        with pytest.raises(ConfigError, match=key):
+            load_settings({"SENDER_API_TOKEN": "secret-key", key: value}, env_file=path, require_service=True)

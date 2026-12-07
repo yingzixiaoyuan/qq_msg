@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .config import Settings
-from .models import ConfigError, MessageMode, QQAuthPermanentError, QQAuthTransientError, QQEvent, SendOutcome, SendResult
+from .models import ConfigError, MessageMode, QQAuthPermanentError, QQEvent, SendOutcome, SendResult
 from .qq_api import QQApi
 from .qq_auth import QQAuth
 from .qq_events import IncompleteDispatch
@@ -56,26 +56,12 @@ async def _check_resume(gateway: QQGateway) -> bool:
 
 async def _watch_refresh(gateway: QQGateway, auth: QQAuth) -> bool:
     await gateway.ready.wait()
-    backoff = 1.0
-    while True:
-        await asyncio.sleep(max(0.1, auth.refresh_in))
-        if auth.refresh_in > 0:
-            # Discovery may have refreshed the cache during reconnect. Wait
-            # for this token's actual refresh window instead of counting that.
-            continue
-        previous_version = auth.version
-        try:
-            await auth.get_token()
-        except QQAuthPermanentError as error:
-            log.error("QQ token refresh stopped: %s", error)
-            return False
-        except QQAuthTransientError as error:
-            log.warning("QQ token refresh retry in %.0fs: %s", backoff, error)
-            await asyncio.sleep(backoff)
-            backoff = min(30, backoff * 2)
-        else:
-            if auth.version > previous_version:
-                return True
+    try:
+        await auth.refresh_when_due()
+    except QQAuthPermanentError as error:
+        log.error("QQ token refresh stopped: %s", error)
+        return False
+    return True
 
 
 async def run_probe(

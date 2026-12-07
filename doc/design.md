@@ -6,6 +6,8 @@
 选型背景：[QQ 机器人接入调研与技术选型记录](qq-bot-integration.md)  
 审查修订依据：[文档审查记录](review-2026-12-07.md)
 
+首版实现与验证状态：[交付记录](delivery-status.md)。以下描述当前 SQLite v1 实现；真实平台验收状态单独记录，不由离线测试替代。
+
 ## 1. 设计目标与架构概览
 
 `sender` 是一个单进程、单事件循环的本地异步服务（Python 3.11 + `aiohttp` + SQLite），直接基于 QQ 官方 OpenAPI v2 与 WebSocket 协议实现，不引入第三方 QQ SDK。
@@ -90,7 +92,7 @@ sender/
 │   ├── config.py               # 配置读取、别名兼容与校验
 │   ├── logging_setup.py        # 日志格式、脱敏过滤器与文件轮转
 │   ├── models.py               # 领域数据结构、枚举与错误类型
-│   ├── storage.py              # 单线程 SQLite 连接、Schema 迁移与事务化 DAO
+│   ├── storage.py              # 单线程 SQLite 连接、Schema 初始化/校验与事务操作
 │   ├── qq_auth.py              # Access Token 获取、缓存与并发刷新
 │   ├── qq_api.py               # OpenAPI v2 发送封装与错误映射
 │   ├── qq_gateway.py           # WebSocket 网关状态机与事件解析
@@ -121,7 +123,7 @@ sender/
 | `models.py` | 枚举（`TargetType`、`MessageMode`、`MessageStatus`、`ConnectionState`、`SendOutcome`）、dataclass 与异常基类 | 无 |
 | `config.py` | 从环境变量与 `.env` 加载并校验配置，输出不可变 `Settings` | `models` |
 | `logging_setup.py` | 脱敏过滤（屏蔽 `Authorization`、`AppSecret`、`access_token`、`SENDER_API_TOKEN`）与 `RotatingFileHandler` | `config` |
-| `storage.py` | 单工作线程 SQLite 建表/迁移、备份校验、原子事务封装（AppID 隔离、幂等、去重、容量、状态流转、清理） | `models` |
+| `storage.py` | 单工作线程 SQLite v1 建表/校验、原子事务封装（AppID 隔离、幂等、去重、容量、状态流转、清理） | `models` |
 | `qq_auth.py` | `POST /app/getAppAccessToken` 鉴权、缓存、临时/永久错误区分与 `asyncio.Lock` 并发刷新 | `config`, `models` |
 | `qq_api.py` | `GET /gateway`、`POST /v2/users|groups/.../messages`、`allow_redirects=False` 与 `err_code` 决策表 | `config`, `models`, `qq_auth` |
 | `qq_gateway.py` | WS 生命周期、握手超时、心跳、`acked_seq` 续传、关闭码分类与标准化事件分发 | `config`, `models`, `qq_auth`, `qq_api` |
@@ -339,9 +341,9 @@ stateDiagram-v2
   PRAGMA busy_timeout = 2000;
   ```
 - **迁移流程**：
-  1. 读取 `schema_version`（新库初始化为版本 1）。
-  2. 若数据库版本高于当前程序支持版本，直接报错退出，**绝不覆盖或新建空库**。
-  3. 若需要升级版本，先通过 SQLite online backup API 备份为 `sender.db.bak.<old_version>.<timestamp>`，再在单个事务中执行迁移 SQL 并更新版本号；迁移失败时中止启动。
+  1. 空库在事务中初始化 Schema v1；已有库必须包含 `schema_version` 且版本记录为 `[1]`。
+  2. 当前仅支持 v1，版本不兼容或缺少版本信息时直接报错退出，**绝不覆盖或新建空库**；启动执行 `quick_check` 和外键完整性检查。
+  3. 首版没有历史版本升级路径。将来引入新 Schema 时，须先通过 SQLite online backup API 备份，再在单个事务中执行迁移 SQL 并更新版本号；迁移失败时中止启动。
 
 ### 5.2 表结构 DDL（v1，含 AppID 复合外键强隔离）
 
@@ -468,8 +470,8 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
 ### 6.1 指令解析、TTL 起点与未绑定频控（`commands.py`）
 
 - `Command` 定义指令名、帮助说明和生成回复的方法。`PingCommand` 与 `HelpCommand` 实现该接口。`CommandRouter` 根据正文查找并调用已注册的实现，`HelpCommand` 从同一注册表生成帮助内容。新增指令实现后在启动时注册即可。
-- 探测与常驻服务共用 `QQGateway` 来接收标准化的 `QQEvent`，通过 `QQEvent.reply_deadline()` 计算截止时间，再调用 `QQApi.reply_to()`。`reply_to()` 使用事件的会话和原消息 ID，底层 `send_message()` 统一构造 `msg_seq=1`，并处理鉴权和错误分类。
-- M2 通过 `sender serve` 在前台运行，通过网关状态日志查看连接。指令先进入进程内有界队列，发送等待由后台任务处理。真号联调通过 `--target` 复用探测得到的会话指纹。M3 接入 SQLite 与本地状态接口，之后沿用相同的指令与 QQ 协议接口。
+- 探测与常驻服务共用 `QQGateway` 来接收标准化的 `QQEvent`，通过 `QQEvent.reply_deadline()` 计算截止时间。探测调用 `QQApi.reply_to()`，常驻服务把回复入库后由 `Delivery` 调用 `QQApi.send_message()`；两者共用请求构造、`msg_seq=1`、鉴权和错误分类。
+- `sender serve` 在前台运行，指令去重和回复入队在同一 SQLite 事务中提交，后台投递与本地 HTTP 共用该数据库。真号联调通过 `--target` 复用探测得到的会话指纹，同时限制事件处理与投递。
 - **消息类型准入**：首版仅当 `message_type == 0`（普通文本）时进入指令匹配；富媒体、卡片、引用等其他类型（或 `message_type` 缺失）仅更新候选对象 `last_seen_at`，不触发指令回复。
 - **文本归一化**：
   - 单聊与群聊均直接取 `content.strip()`（按官方 `GROUP_AT_MESSAGE_CREATE` 文档，`content` 已自动去除 `@机器人` 前缀；不得盲目剥离正文中的其他 `@`）。
@@ -478,7 +480,7 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
   - 解析事件中的 RFC3339 `d.timestamp` 为 UTC 时间 `msg_ts`，以 `base_ts = min(msg_ts, now)` 计算 `expires_at = base_ts + 55 分钟`（相对平台 60 分钟上限预留 5 分钟余量）。
   - 若 `d.timestamp` 缺失或无法解析，采用保守策略：记录 `WARNING` 告警，不按 `now + 55 分钟` 当作新消息放行（不创建回复任务）。
   - 若计算出的 `expires_at <= now`，直接记去重并记录已过期日志，不创建待发任务。
-- **未绑定对象 30 秒冷却**：内存维护 `dict[target_id, float]` 记录未绑定对象上次回复时间，30 秒内再次触发基础指令时只做去重登记、不生成新回复。
+- **未绑定对象 30 秒冷却**：在同一 SQLite 事务中查询该对象最近 30 秒创建的回复任务，有记录则只做去重登记、不生成新回复。冷却依据入队时间，重启后仍有效。
 
 ### 6.2 投递调度器（`delivery.py`）
 
@@ -506,7 +508,7 @@ stateDiagram-v2
 #### 独立过期扫描与严格 FIFO 调度算法
 
 1. **独立过期扫描（不依赖 WS 就绪）**：
-   - 调度循环每秒执行一次（以及新任务唤醒时执行）：无论 WS 当前是 `ready`、`reconnecting` 还是 `starting`，都先对当前 `app_id` 下 `status IN ('queued', 'retry_wait') AND expires_at <= now` 批量置为 `expired`（绝不修改 `sending`），及时释放队列容量。
+   - 独立维护协程每秒执行一次：无论 WS 当前是 `ready`、`reconnecting` 还是 `starting`，都对当前 `app_id` 下 `status IN ('queued', 'retry_wait') AND expires_at <= now` 批量置为 `expired`（绝不修改 `sending`），及时释放队列容量。投递循环每 250ms 检查一次待发任务，领取任务和新入队事务也会执行过期收敛。
 2. **WS 在线门禁**：
    - 只有当服务未进入 `stopping` 且网关处于 `ready` 状态时，才继续挑选并向 QQ 发送任务。
 3. **严格同目标 FIFO（防止旧任务 `retry_wait` 时新任务插队）**：
@@ -538,6 +540,8 @@ stateDiagram-v2
    - `FAILED_RETRYABLE_PRE_SEND`：总尝试上限 3 次，等待 `5s`（第 1 次失败后）、`15s`（第 2 次失败后）；若 `next_attempt_at >= expires_at` 直接标 `expired`。
    - `FAILED_RATE_LIMIT`：优先采用响应 `Retry-After`，无指示至少等 `60s`；按 `rate_limit_scope` 同步更新 `target_next_send_at[target_id]`（单关系或未知范围）或 `global_next_send_at`（Bot 级）；总尝试上限 3 次，若 `next_attempt_at >= expires_at` 直接标 `expired`。
    - `FAILED_DAILY_QUOTA`：若能确定次日恢复时间且早于 `expires_at` 则安排在该恢复时间之后再试；若无法确认恢复时间或已超过 `expires_at`，直接标 `expired`（绝不按 60 秒短周期反复重试）。
+   - `retry_wait.next_attempt_at` 持久化，重启不会提前重试该任务。全局与对象发送间隔、平台限流的对象冷却保存在当前进程内，重启会重置；它们不能代替平台额度管理。
+   - 目前尚未确认能唯一识别每日额度和 Bot 级限流的 QQ 业务码，实际 REST 分类不猜测这些状态；普通 `429` / `40034100` 按未知范围的对象限流处理。日额度分支已有离线测试，接入真实映射仍需要平台证据。
 
 ---
 
@@ -642,20 +646,20 @@ stateDiagram-v2
 
 1. 加载并校验配置（`config.py`）→ 初始化脱敏日志（`logging_setup.py`）。
 2. 确保 `data_dir` 可写并获取 `sender.lock` 单实例排他锁。
-3. 启动单工作线程 `Storage`，校验/备份并执行 Schema 迁移，对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）。
+3. 启动单工作线程 `Storage`，初始化或校验 Schema v1，对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）及留存清理。
 4. 创建共享 `aiohttp.ClientSession` 及 `QQAuth` / `QQApi` / `QQGateway`。
 5. 启动本地 HTTP 服务（此时 `/health/live` 返回 `200`，`/health/ready` 返回 `503`）。
-6. 启动 WebSocket 网关协程、投递调度协程（含每秒过期扫描）、定期清理协程；待网关收到 `READY` 后 `/health/ready` 返回 `200`。
+6. 启动 WebSocket 网关、投递调度和定期维护协程；网关收到 `READY` 后 `/health/ready` 返回 `200`，Token 维护协程开始按有效期提前刷新。
 
 ### 8.2 优雅停机（`SIGINT` / `SIGTERM`，统一 15 秒总预算）
 
-1. 记录停机截止时间 `deadline = time.monotonic() + 15.0`，立即置 `stopping = True`：
+1. 收到停止信号立即设置停止标记，并通知 SQLite 工作线程停止接单：
    - `/health/ready` 立刻返回 `503`；
    - `/v1/messages` 拒绝新入队（返回 `503`）；
    - `commands.py` 停止接收新 QQ 指令回复入队，且 `storage.py` 两个入队写事务提交前均复核 `not stopping`。
-2. 通知投递调度器停止拉取新任务，停止接受新 HTTP 连接，在剩余预算（`deadline - now`）内等待在途 HTTP 请求与正在进行的单次发送任务自然完成。
-3. 若到达 15 秒总预算仍有未返回任务：取消所有后台协程（心跳、网关、清理、在途发送）并 `await` 它们彻底退出；未获确定结果的在途发送保持 `sending`（下次启动由崩溃恢复机制转为 `unknown`）。
-4. 优雅关闭 WebSocket、本地 HTTP Server 与 `ClientSession`。
+2. 停止拉取新任务和接受新 HTTP 连接，取消网关、维护和 Token 刷新；在途 HTTP 请求与单次发送共用 13 秒排空窗口，另外预留 2 秒用于数据库关闭。
+3. 排空窗口结束后，取消剩余任务并 `await` 它们退出；未获确定结果的在途发送保持 `sending`（下次启动转为 `unknown`）。窗口内取得明确发送结果则落库保存。
+4. 关闭 WebSocket、本地 HTTP Server 与 `ClientSession`。
 5. 等待 `Storage` 单工作线程排空未决短事务后关闭 SQLite 连接，最后释放 `sender.lock`。
 
 ---
@@ -672,4 +676,4 @@ stateDiagram-v2
    - `delivery.py`：**同目标旧任务 `retry_wait` 时新任务不插队且其他目标不被阻塞**、离线期间过期任务自动释放容量、日额度耗尽不按 60 秒循环打、回复优先。
    - `http_api.py` & `app.py`：鉴权、16 KiB 限制、`bind` 原子启用、`pending` 三态过滤、`200` 幂等完整返回、停机信号到达时同时有 HTTP 提交 + QQ 指令 + 长时发送的 15 秒收口行为。
 2. **真实环境联调（M1 最小探测 / M2 收发）**：
-   - M1 仅对维护者指定的测试单聊和测试群执行最小协议探测，采样并脱敏记录两类消息与八类关系/开关事件的实际载荷及错误码，确认当前个人认证账号的主动发送权限后，再进入 M2 正式收发开发。
+   - 仅在维护者指定的测试单聊和测试群验收。M1 已完成部分协议探测；按维护者要求，其余开发先完成，Token 实际续期、完整服务收发与关系事件等真号项目留待维护者统一验证。

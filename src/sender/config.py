@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -14,11 +15,29 @@ _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 
 
 @dataclass(frozen=True, slots=True)
+class LocalSettings:
+    api_token: str = field(default="", repr=False)
+    port: int = 8765
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     qq_app_id: str = field(repr=False)
     qq_app_secret: str = field(repr=False)
     qq_api_base_url: str = field(default=DEFAULT_QQ_API_BASE_URL, repr=False)
     log_level: str = "INFO"
+
+    local: LocalSettings = field(default_factory=LocalSettings)
+    data_dir: Path = field(default_factory=lambda: Path.home() / ".local/share/sender")
+    outbox_limit: int = 1000
+    reply_reserve: int = 20
+    message_ttl_seconds: int = 86400
+    global_send_interval_sec: float = 3.0
+    target_send_interval_sec: float = 4.0
 
     @property
     def mock(self) -> bool:
@@ -71,8 +90,32 @@ def _read_env(path: Path, *, optional: bool) -> dict[str, str]:
     return values
 
 
+def _number(values, key, default, minimum, maximum, *, cast=int):
+    try:
+        number = cast(values.get(key, default))
+        if (cast is not float or math.isfinite(number)) and minimum <= number <= maximum:
+            return number
+    except (ValueError, OverflowError):
+        pass
+    raise ConfigError(f"缺失或无效的配置：{key}")
+
+
+def _local(values) -> LocalSettings:
+    token = values.get("SENDER_API_TOKEN", "").strip()
+    if not token or not re.fullmatch(r"[!-~]+", token):
+        raise ConfigError("缺失或无效的配置：SENDER_API_TOKEN")
+    if values.get("SENDER_BIND_HOST", "127.0.0.1").strip() != "127.0.0.1":
+        raise ConfigError("无效的配置：SENDER_BIND_HOST 必须为 127.0.0.1")
+    return LocalSettings(token, _number(values, "SENDER_PORT", 8765, 1, 65535))
+
+
+def load_local_settings(*, env_file: Path | None = None) -> LocalSettings:
+    return _local(_read_env(env_file or Path(".env"), optional=env_file is None) | dict(os.environ))
+
+
 def load_settings(
-    environ: Mapping[str, str] | None = None, *, env_file: Path | None = None
+    environ: Mapping[str, str] | None = None, *, env_file: Path | None = None,
+    require_service: bool = False,
 ) -> Settings:
     env = os.environ if environ is None else environ
     file_values = _read_env(env_file or Path(".env"), optional=env_file is None)
@@ -102,4 +145,22 @@ def load_settings(
         invalid.append("SENDER_LOG_LEVEL")
     if invalid:
         raise ConfigError("缺失或无效的配置：" + "、".join(invalid))
-    return Settings(app_id, secret, base_url, log_level)
+    if not require_service:
+        return Settings(app_id, secret, base_url, log_level)
+    values = file_values | dict(env)
+    local = _local(values)
+    raw_directory = first("SENDER_DATA_DIR", default="~/.local/share/sender")
+    if not raw_directory:
+        raise ConfigError("无效的配置：SENDER_DATA_DIR")
+    try:
+        directory = Path(raw_directory).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigError("无效的配置：SENDER_DATA_DIR") from None
+    capacity = _number(values, "SENDER_OUTBOX_LIMIT", 1000, 1, float("inf"))
+    reserve = _number(values, "SENDER_REPLY_RESERVE", 20 if capacity > 20 else 0, 0, capacity - 1)
+    return Settings(
+        app_id, secret, base_url, log_level, local, directory, capacity, reserve,
+        _number(values, "SENDER_MESSAGE_TTL_SECONDS", 86400, 1, 604800),
+        _number(values, "SENDER_GLOBAL_SEND_INTERVAL_SEC", 3.0, 0.1, float("inf"), cast=float),
+        _number(values, "SENDER_TARGET_SEND_INTERVAL_SEC", 4.0, 0.1, float("inf"), cast=float),
+    )

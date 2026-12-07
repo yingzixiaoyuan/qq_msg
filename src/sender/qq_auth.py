@@ -94,6 +94,23 @@ class QQAuth:
             log.info("QQ token version=%d expires_in=%ds", self.version, ttl)
             return token
 
+    async def refresh_when_due(self) -> None:
+        backoff = 1.0
+        while True:
+            await asyncio.sleep(max(0.1, self.refresh_in))
+            if self.refresh_in > 0:
+                continue  # Another caller renewed during the wait.
+            previous_version = self.version
+            try:
+                await self.get_token()
+            except QQAuthTransientError as error:
+                log.warning("QQ token refresh retry in %.0fs: %s", backoff, error)
+                await asyncio.sleep(backoff)
+                backoff = min(30, backoff * 2)
+            else:
+                if self.version > previous_version:
+                    return
+
     async def _fetch(self) -> tuple[str, int]:
         try:
             async with self._session.post(

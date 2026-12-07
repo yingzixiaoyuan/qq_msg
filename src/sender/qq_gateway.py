@@ -5,6 +5,7 @@ import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
@@ -87,6 +88,7 @@ class QQGateway:
         self.recv_seq: int | None = None
         self.acked_seq: int | None = None
         self.bot_name: str | None = None
+        self.last_event_at: str | None = None
         self.heartbeat_acks = 0
 
     def request_reconnect(self) -> None:
@@ -263,7 +265,8 @@ class QQGateway:
             else:
                 self.resumed.set()
             self._acknowledge(seq)
-            log.info("QQ gateway received %s", name)
+            self.last_event_at = datetime.now(UTC).isoformat()
+            log.info("QQ gateway received %s bot_name=%s", name, self.bot_name)
             self._set_state(ConnectionState.READY)
             return True
         if expected == "READY":
@@ -274,6 +277,7 @@ class QQGateway:
             event = parse_dispatch(frame, on_incomplete=self._on_incomplete)
             if event is not None:
                 await self._on_event(event)
+                self.last_event_at = datetime.now(UTC).isoformat()
         except Exception as error:
             raise _Reconnect(f"event processing failed: {type(error).__name__}") from None
         self._acknowledge(seq)
