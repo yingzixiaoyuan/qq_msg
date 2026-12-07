@@ -26,11 +26,12 @@ conda run -n sender python -m pytest -q -W error
 
 ## 前台运行机器人
 
-真号联调先用下文的只读探测获取已授权的测试会话指纹，并确认同一机器人的探测或服务已退出。将 `TEST_C2C` 和 `TEST_GROUP` 设为对应会话指纹。
+在项目根目录执行 `make start`，使用 Conda `sender` 环境和 `.envrc` 启动。可通过 `SENDER_ENV_FILE` 指定其他配置文件。
+
+真号联调先用下文的只读探测获取已授权的测试会话指纹，等同一机器人的探测或服务退出后再启动。将 `TEST_C2C` 和 `TEST_GROUP` 设为对应会话指纹。
 
 ```sh
-conda run --no-capture-output -n sender sender serve --env-file .envrc \
-  --target "$TEST_C2C" --target "$TEST_GROUP"
+make start ARGS="--target $TEST_C2C --target $TEST_GROUP"
 ```
 
 日志出现 `state=ready` 后，在测试单聊输入 `/ping` 或 `/help`，或在测试群 @ 机器人并输入相同指令。每个会话有 30 秒冷却，测试同一会话的第二条指令时请间隔至少 30 秒。通过标准错误查看连接状态及发送结果，按 Ctrl+C 停止服务。
