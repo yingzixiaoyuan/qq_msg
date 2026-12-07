@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .commands import CommandReply
 from .config import Settings
-from .models import ConfigError, QQEvent, SendResult
+from .models import ConfigError, QQEvent, SendResult, TargetType
 
 log = logging.getLogger(__name__)
 _ACTIVE = "('queued', 'retry_wait', 'sending')"
@@ -93,10 +93,27 @@ class Repository:
                 "SELECT id FROM targets WHERE app_id=? AND alias=?", alias
             ):
                 raise OperationError(409, "CONFLICT", "候选已绑定或别名已占用")
-            self.db.execute("""
-                UPDATE targets SET alias=?,local_enabled=1,bound_at=?,updated_at=? WHERE app_id=? AND id=?
-            """, (alias, stamp(now), stamp(now), self.app_id, candidate))
-            return self._target(self._one("SELECT * FROM targets WHERE app_id=? AND id=?", candidate))
+            return self._target(self._set_binding(candidate, alias, stamp(now)))
+
+    def _set_binding(self, candidate: str, alias: str, at: str):
+        self.db.execute("""
+            UPDATE targets SET alias=?,local_enabled=1,bound_at=?,updated_at=? WHERE app_id=? AND id=?
+        """, (alias, at, at, self.app_id, candidate))
+        return self._one("SELECT * FROM targets WHERE app_id=? AND id=?", candidate)
+
+    def _bind_command(self, target, alias: str, at: str):
+        if target["target_type"] != TargetType.C2C:
+            return target, "请在与机器人的单聊中发送 /bind <QQ号或别名>。"
+        if target["bound_at"] is not None:
+            if target["alias"] != alias:
+                return target, f"当前已绑定为 {target['alias']}，不能通过 /bind 更换别名。"
+            if not target["local_enabled"]:
+                return target, f"已绑定：{alias}，但接收已被停用，请联系管理员启用。"
+        elif self._one("SELECT id FROM targets WHERE app_id=? AND alias=?", alias):
+            return target, "绑定失败：别名已被占用，请换一个。"
+        else:
+            target = self._set_binding(target["id"], alias, at)
+        return target, f"绑定成功：{alias}\n发送通知时将 target 设为 {alias}。"
 
     def enable(self, alias: str, enabled: bool, now: datetime) -> dict:
         with self._write(admitting=True):
@@ -207,7 +224,10 @@ class Repository:
             if not self._has_room(at):
                 log.warning("QQ command ignored: reply queue full")
                 return
-            task_id = self._enqueue(target, reply.content, at, expires, source_id=event.msg_id)
+            content = reply.content
+            if reply.bind_alias is not None:
+                target, content = self._bind_command(target, reply.bind_alias, at)
+            task_id = self._enqueue(target, content, at, expires, source_id=event.msg_id)
             self._execute("UPDATE received_events SET reply_message_id=?2 WHERE app_id=?1 AND dedup_key=?3",
                           task_id, dedup)
 

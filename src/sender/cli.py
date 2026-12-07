@@ -10,10 +10,10 @@ import aiohttp
 
 from .app import ServiceOptions, run_service
 from .config import load_local_settings, load_settings
-from .http_api import valid_alias
 from .logging_setup import configure_logging
 from .models import ConfigError, MessageMode
 from .probe import ProbeOptions, run_probe
+from .targets import valid_alias
 
 
 def _parser() -> argparse.ArgumentParser:

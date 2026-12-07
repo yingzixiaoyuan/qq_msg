@@ -162,6 +162,54 @@ async def test_notification_http_cli_and_restart(serve, qq_mock, tmp_path, unuse
     ]
 
 
+async def test_chat_bind_then_http_send_survives_migration(serve, qq_mock, tmp_path, unused_tcp_port):
+    posts = []
+    bind_event = message(TargetType.C2C, "user", "/bind 123456789", seq=2)
+
+    async def socket(request):
+        ws, _ = await open_ws(request)
+        await online(ws)
+        # Also replay on restart: binding and its confirmation must not repeat.
+        await ws.send_json(bind_event)
+        await ws.send_json(bind_event)
+        await answer_heartbeats(ws)
+        return ws
+
+    async def send(request):
+        posts.append((request.path, await request.json()))
+        return web.json_response({"id": "qq-result"})
+
+    settings = await serve(qq_mock(socket=socket, send=send))
+    local = LocalSettings("mock-local-token", unused_tcp_port)
+    settings = replace(settings, local=local, data_dir=tmp_path, global_send_interval_sec=0.1,
+                       target_send_interval_sec=0.1)
+    async with aiohttp.ClientSession(local.base_url, headers={"Authorization": f"Bearer {local.api_token}"}) as client:
+        async with running(settings):
+            rows = await wait_for_request(client, "/v1/targets?pending=false",
+                                          lambda code, data: code == 200 and len(data["items"]) == 1)
+            assert rows["items"][0]["alias"] == "123456789"
+            assert rows["items"][0]["openid"] == "user"
+            sent = await request(client, "POST", "/v1/messages", expected=202,
+                                 headers={"Idempotency-Key": "first"},
+                                 json={"target": "123456789", "text": "first notice"})
+            await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
+        migrated = tmp_path / "migrated"
+        migrated.mkdir()
+        shutil.copy2(tmp_path / "sender.db", migrated / "sender.db")
+        async with running(replace(settings, data_dir=migrated)):
+            await wait_for_request(client, "/health/ready", lambda code, _: code == 200)
+            sent = await request(client, "POST", "/v1/messages", expected=202,
+                                 headers={"Idempotency-Key": "second"},
+                                 json={"target": "123456789", "text": "second notice"})
+            await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
+    assert posts == [
+        ("/v2/users/user/messages", {"msg_type": 0, "msg_id": "private-msg-2", "msg_seq": 1,
+                                     "content": "绑定成功：123456789\n发送通知时将 target 设为 123456789。"}),
+        ("/v2/users/user/messages", {"msg_type": 0, "content": "first notice"}),
+        ("/v2/users/user/messages", {"msg_type": 0, "content": "second notice"}),
+    ]
+
+
 async def test_service_rejects_second_instance_and_occupied_port(serve, qq_mock, tmp_path, unused_tcp_port):
     async def socket(request):
         ws, _ = await open_ws(request)

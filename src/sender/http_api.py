@@ -13,9 +13,9 @@ from aiohttp import web
 from .config import LocalSettings
 from .qq_gateway import QQGateway
 from .storage import OperationError, Repository, Storage
+from .targets import ALIAS_HELP, valid_alias
 
 log = logging.getLogger(__name__)
-_ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _REQUEST_LIMIT = 16 * 1024
 
 
@@ -23,13 +23,9 @@ def invalid(message: str) -> OperationError:
     return OperationError(422, "INVALID_ARGUMENT", message)
 
 
-def valid_alias(alias) -> bool:
-    return isinstance(alias, str) and _ALIAS.fullmatch(alias) is not None
-
-
 def _alias(alias) -> str:
     if not valid_alias(alias):
-        raise invalid("别名须为 1–64 个字母、数字、下划线或连字符，且以字母或数字开头")
+        raise invalid(ALIAS_HELP)
     return alias
 
 

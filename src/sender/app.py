@@ -11,7 +11,7 @@ from threading import Event
 
 from aiohttp import ClientSession, web
 
-from .commands import CommandRouter, HelpCommand, PingCommand
+from .commands import BindCommand, CommandRouter, HelpCommand, PingCommand
 from .config import Settings
 from .delivery import Delivery, maintain
 from .http_api import create_http
@@ -81,7 +81,7 @@ async def _run(
     settings: Settings, options: ServiceOptions, stop: asyncio.Event, stopping: Event,
     storage: Storage, session: ClientSession, register_token: Callable[[str], None] | None,
 ) -> bool:
-    router = CommandRouter((PingCommand(), HelpCommand()))
+    router = CommandRouter((PingCommand(), HelpCommand(), BindCommand()))
     auth = QQAuth(session, settings, register_token=register_token)
     api = QQApi(session, settings, auth)
 

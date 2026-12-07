@@ -6,6 +6,12 @@ from .config import Settings
 from .models import ConfigError, TargetType
 
 _FINGERPRINT = re.compile(r"(?:c2c|group):[0-9a-f]{24}")
+_ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+ALIAS_HELP = "别名须为 1–64 个字母、数字、下划线或连字符，且以字母或数字开头"
+
+
+def valid_alias(alias: object) -> bool:
+    return isinstance(alias, str) and _ALIAS.fullmatch(alias) is not None
 
 
 def validate_fingerprint(value: str) -> None:

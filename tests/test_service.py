@@ -40,6 +40,7 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
         stale = datetime.now(UTC) - timedelta(minutes=56)
         events = [
             message(TargetType.GROUP, "outside-scope", "/ping", seq=2),
+            message(TargetType.C2C, "outside-scope", "/bind outsider", seq=14),
             message(TargetType.C2C, "user", "/ping more", seq=3),
             message(TargetType.C2C, "user", "/ping", seq=4, kind=1),
             message(TargetType.C2C, "user", "/ping", seq=5, when="invalid"),
@@ -93,7 +94,8 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
         assert b"state=ready" in logs and b"state=stopping" in stderr
         assert b"mock-access-token" not in logs + stderr
         assert b"private-msg-" not in logs + stderr
-        help_text = "可用指令\n/ping  检查机器人是否在线\n/help  查看可用指令"
+        help_text = ("可用指令\n/ping  检查机器人是否在线\n/help  查看可用指令"
+                     "\n/bind  绑定通知接收别名（仅单聊）：/bind <QQ号或别名>")
         assert posts == [
             (f"/v2/{target}/messages", {"msg_type": 0, "msg_id": f"private-msg-{seq}", "msg_seq": 1, "content": text})
             for target, seq, text in (
