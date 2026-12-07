@@ -1,0 +1,1 @@
+"""Sender QQ bot integration."""

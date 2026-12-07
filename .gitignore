@@ -1,0 +1,17 @@
+.envrc
+.env
+.env.*
+!.env.example
+.direnv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+*.db*
+sender.lock
+logs/
