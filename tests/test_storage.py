@@ -5,7 +5,7 @@ from threading import Event
 
 import pytest
 
-from sender.commands import CommandRouter, PingCommand
+from sender.commands import CommandRouter, HelpCommand, PingCommand
 from sender.config import Settings
 from sender.delivery import disposition, retry_delay
 from sender.models import ConfigError, QQEvent, SendOutcome, SendResult, TargetType
@@ -36,22 +36,37 @@ async def enqueue(storage, now, alias, key):
     return body["id"]
 
 
-async def test_reply_deduplicated_after_restart_and_cooldown(tmp_path):
+@pytest.mark.parametrize("scene", [TargetType.C2C, TargetType.GROUP])
+async def test_repeated_commands_reply_individually_and_replayed_events_stay_deduplicated(tmp_path, scene):
     settings = Settings("app-a", "secret", data_dir=tmp_path)
     now = datetime.now(UTC)
-    router = CommandRouter((PingCommand(),))
-    event = parse_dispatch(message(TargetType.GROUP, "group", "/ping", seq=2, when=now.isoformat()))
+    router = CommandRouter((PingCommand(), HelpCommand()))
+    events = [
+        parse_dispatch(message(scene, "chat", command, seq=seq, when=now.isoformat()))
+        for seq, command in enumerate(("/ping", "/ping", "/help", "/help"), 2)
+    ]
     async with Storage(settings, Event()) as storage:
-        await storage.call(Repository.receive, event, router.create_reply(event, now), now)
-        task = await claim(storage, now)
-        assert task["source_msg_id"] == "private-msg-2"
-        assert task["msg_seq"] == 1
-        await storage.call(Repository.finish, task, SendResult(SendOutcome.SENT, "pong-id"), now, "sent", None)
-    later = now + timedelta(seconds=31)
+        for event in events:
+            for _ in range(2):
+                await storage.call(Repository.receive, event, router.create_reply(event, now), now)
+        assert (await storage.call(Repository.targets, True))[0]["bound_at"] is None
+        for event in events:
+            task = await claim(storage, now)
+            assert task is not None, "Every distinct command message needs its own reply"
+            assert task["source_msg_id"] == event.msg_id
+            assert task["msg_seq"] == 1
+            assert task["content"] == router.create_reply(event, now).content
+            await storage.call(Repository.finish, task, SendResult(SendOutcome.SENT, "reply-id"), now, "sent", None)
+        assert await claim(storage, now) is None
+    later = now + timedelta(seconds=1)
     async with Storage(settings, Event()) as storage:
-        await storage.call(Repository.receive, event, router.create_reply(event, later), later)
+        for event in events:
+            await storage.call(Repository.receive, event, router.create_reply(event, later), later)
         assert await claim(storage, later) is None
-        assert (await storage.call(Repository.message, task["id"]))["qq_msg_id"] == "pong-id"
+        assert (await storage.call(Repository.message, task["id"]))["qq_msg_id"] == "reply-id"
+        fresh = parse_dispatch(message(scene, "chat", "/help", seq=6, when=later.isoformat()))
+        await storage.call(Repository.receive, fresh, router.create_reply(fresh, later), later)
+        assert (await claim(storage, later))["source_msg_id"] == fresh.msg_id
 
 
 async def test_fifo_reply_priority_and_queued_permission_check(tmp_path):

@@ -6,7 +6,7 @@
 
 `Command` 封装指令名、帮助说明和生成回复的方法。`PingCommand`、`HelpCommand` 继承并实现该接口，`CommandRouter` 按指令名调用对应实现。帮助内容从同一注册表生成。测试注册 `/echo` 后，路由和 `/help` 均能识别它。
 
-探测与服务共用 `QQGateway`、事件解析、`QQEvent.reply_deadline()` 和 `QQApi.reply_to()`。被动回复始终使用触发消息的 `d.id` 作为 `msg_id`，并携带 `msg_seq=1`。离线联调通过 CLI 启动，检查了单聊与原群的实际 HTTP 路径和请求体、过期拦截、目标过滤、冷却和 SIGTERM 退出。
+探测与服务共用 `QQGateway`、事件解析、`QQEvent.reply_deadline()` 和 `QQApi.reply_to()`。被动回复始终使用触发消息的 `d.id` 作为 `msg_id`，并携带 `msg_seq=1`。离线联调通过 CLI 启动，检查了单聊与原群的实际 HTTP 路径和请求体、过期拦截、目标过滤和 SIGTERM 退出。早期的未绑定回复冷却已按维护者要求删除，单聊和群聊均允许连续多次触发指令。
 
 M2 当时使用进程内发送队列，在本次运行中去重；M3 已将它替换为 SQLite，重启保留队列、去重和发送结果。
 

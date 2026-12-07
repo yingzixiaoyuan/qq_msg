@@ -47,7 +47,10 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
             message(TargetType.C2C, "user", "@other /ping", seq=7),
             message(TargetType.C2C, "user", " /ping\n", seq=8),
             message(TargetType.C2C, "user", "/help", seq=9),
-            message(TargetType.GROUP, "group", " /help", seq=10),
+            message(TargetType.C2C, "user", "/ping", seq=10),
+            message(TargetType.GROUP, "group", "/ping", seq=11),
+            message(TargetType.GROUP, "group", " /help", seq=12),
+            message(TargetType.GROUP, "group", "/help", seq=13),
         ]
         incomplete = message(TargetType.C2C, "user", "/ping", seq=3)
         del incomplete["d"]["id"]
@@ -78,7 +81,7 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
     try:
         async with asyncio.timeout(4):
             logs = b""
-            while b"scene=group outcome=sent" not in logs:
+            while logs.count(b"outcome=sent status=sent") < 6:
                 line = await proc.stderr.readline()
                 assert line, logs.decode()
                 logs += line
@@ -90,12 +93,13 @@ async def test_serve_cli_routes_exact_commands_to_original_chats(serve, qq_mock,
         assert b"state=ready" in logs and b"state=stopping" in stderr
         assert b"mock-access-token" not in logs + stderr
         assert b"private-msg-" not in logs + stderr
+        help_text = "可用指令\n/ping  检查机器人是否在线\n/help  查看可用指令"
         assert posts == [
-            ("/v2/users/user/messages", {"msg_type": 0, "msg_id": "private-msg-8", "msg_seq": 1, "content": "pong"}),
-            ("/v2/groups/group/messages", {
-                "msg_type": 0, "msg_id": "private-msg-10", "msg_seq": 1,
-                "content": "可用指令\n/ping  检查机器人是否在线\n/help  查看可用指令",
-            }),
+            (f"/v2/{target}/messages", {"msg_type": 0, "msg_id": f"private-msg-{seq}", "msg_seq": 1, "content": text})
+            for target, seq, text in (
+                ("users/user", 8, "pong"), ("users/user", 9, help_text), ("users/user", 10, "pong"),
+                ("groups/group", 11, "pong"), ("groups/group", 12, help_text), ("groups/group", 13, help_text),
+            )
         ]
     finally:
         if proc.returncode is None:

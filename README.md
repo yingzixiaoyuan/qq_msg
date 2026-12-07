@@ -36,7 +36,7 @@ make start
 在项目根目录执行。`make` 会激活 Conda `sender` 环境。用 `make start SENDER_ENV_FILE=/path/to/sender.env` 指定其他配置，按 Ctrl+C 停止。启动前先结束同一机器人的探测和旧服务。
 
 1. 等待日志出现 `state=ready`。如需限定到授权的测试会话，先用下面的只读探测获取指纹，再用 `make start ARGS="--target $TEST_C2C --target $TEST_GROUP"` 启动。该参数同时限定 QQ 事件处理和发送。
-2. 在测试单聊发送 `/ping`，在测试群 @ 机器人并发送 `/ping`，确认两处分别收到 `pong`。未绑定会话的指令有 30 秒冷却，测试 `/help` 时在同一会话间隔至少 30 秒，或绑定后再测。
+2. 在测试单聊发送 `/ping`，在测试群 @ 机器人并发送 `/ping`，确认两处分别收到 `pong`。可以接着发送 `/help`，也可以连续多次触发同一指令；每条新指令消息单独回复，无需绑定或等待本地回复冷却。
 3. 在另一个终端激活 `sender`，用下面的命令查询状态、绑定接收对象并提交一条测试通知。
 
 ```sh

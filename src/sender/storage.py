@@ -204,10 +204,6 @@ class Repository:
                 return
             target = self._one("SELECT * FROM targets WHERE app_id=? AND target_type=? AND openid=?",
                                event.target_type, event.openid)
-            if target["bound_at"] is None and self._one("""
-                SELECT id FROM messages WHERE app_id=? AND target_id=? AND mode='reply' AND created_at>?
-            """, target["id"], stamp(now - timedelta(seconds=30))):
-                return
             if not self._has_room(at):
                 log.warning("QQ command ignored: reply queue full")
                 return

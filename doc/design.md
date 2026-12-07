@@ -97,7 +97,7 @@ sender/
 │   ├── qq_api.py               # OpenAPI v2 发送封装与错误映射
 │   ├── qq_gateway.py           # WebSocket 网关状态机与事件解析
 │   ├── targets.py              # 对象发现、绑定、停启用与平台状态更新
-│   ├── commands.py             # 指令解析、未绑定限流与事件去重入队
+│   ├── commands.py             # 指令解析与回复生成
 │   ├── delivery.py             # 发送调度、优先级、频控、重试与过期清理
 │   ├── http_api.py             # 本地 HTTP 接口与鉴权中间件
 │   ├── app.py                  # 服务组装、启停编排、单实例锁与运行状态
@@ -128,7 +128,7 @@ sender/
 | `qq_api.py` | `GET /gateway`、`POST /v2/users|groups/.../messages`、`allow_redirects=False` 与 `err_code` 决策表 | `config`, `models`, `qq_auth` |
 | `qq_gateway.py` | WS 生命周期、握手超时、心跳、`acked_seq` 续传、关闭码分类与标准化事件分发 | `config`, `models`, `qq_auth`, `qq_api` |
 | `targets.py` | 候选对象登记、人工绑定（原子启用）/停启用、好友/群管理事件状态维护 | `models`, `storage` |
-| `commands.py` | 校验 `message_type=0`、解析 `/ping` `/help`、原消息 `timestamp` TTL 计算、未绑定限流与同事务去重入队 | `models`, `storage`, `targets` |
+| `commands.py` | 校验 `message_type=0`、解析 `/ping` `/help`、原消息 `timestamp` TTL 计算、生成回复；交由 `storage.py` 同事务去重入队 | `models` |
 | `delivery.py` | 后台调度循环、独立过期扫描、严格同目标 FIFO、回复优先、频控、重试、`unknown` 判定与数据清理 | `config`, `models`, `storage`, `targets`, `qq_api` |
 | `http_api.py` | 本地 `aiohttp.web` 路由、Bearer 鉴权、请求体 16 KiB 限制与统一错误响应 | `config`, `models`, `storage`, `targets`, `delivery` |
 | `app.py` | 单实例锁、组件装配、启动顺序、信号处理、`stopping` 门禁与 15 秒总预算优雅停机 | 以上全部业务模块 |
@@ -446,7 +446,7 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
    - `BEGIN IMMEDIATE` 单事务：
      1. 复核服务未进入 `stopping`（进入 `stopping` 则拒绝入队）。
      2. `INSERT OR IGNORE INTO received_events (dedup_key, app_id, received_at, reply_message_id) VALUES (...)`，若受影响行数为 0 说明重复事件，直接提交返回。
-     3. 若不需要生成回复（非指令、原消息已过期或未绑定冷却中），到此提交返回。
+     3. 若不需要生成回复（非指令、原消息已过期或缺失有效时间戳），到此提交返回。
      4. 执行步骤 1 的过期收敛并检查 `active_count < outbox_limit`：若总容量已满，仅保留 `received_events` 去重记录并写 `WARNING` 日志（标注因队列满未回复），不突破总上限；若未满，插入 `messages (mode='reply', ...)` 并回填 `received_events.reply_message_id`。
 3. **主动通知幂等校验 + 队列容量检查 + 入队（`http_api.py` → `storage.py`）**：
    - `BEGIN IMMEDIATE` 单事务：
@@ -467,7 +467,7 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
 
 ## 6. 投递调度、限流与指令处理设计
 
-### 6.1 指令解析、TTL 起点与未绑定频控（`commands.py`）
+### 6.1 指令解析、TTL 起点与连续触发（`commands.py`）
 
 - `Command` 定义指令名、帮助说明和生成回复的方法。`PingCommand` 与 `HelpCommand` 实现该接口。`CommandRouter` 根据正文查找并调用已注册的实现，`HelpCommand` 从同一注册表生成帮助内容。新增指令实现后在启动时注册即可。
 - 探测与常驻服务共用 `QQGateway` 来接收标准化的 `QQEvent`，通过 `QQEvent.reply_deadline()` 计算截止时间。探测调用 `QQApi.reply_to()`，常驻服务把回复入库后由 `Delivery` 调用 `QQApi.send_message()`；两者共用请求构造、`msg_seq=1`、鉴权和错误分类。
@@ -480,7 +480,7 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
   - 解析事件中的 RFC3339 `d.timestamp` 为 UTC 时间 `msg_ts`，以 `base_ts = min(msg_ts, now)` 计算 `expires_at = base_ts + 55 分钟`（相对平台 60 分钟上限预留 5 分钟余量）。
   - 若 `d.timestamp` 缺失或无法解析，采用保守策略：记录 `WARNING` 告警，不按 `now + 55 分钟` 当作新消息放行（不创建回复任务）。
   - 若计算出的 `expires_at <= now`，直接记去重并记录已过期日志，不创建待发任务。
-- **未绑定对象 30 秒冷却**：在同一 SQLite 事务中查询该对象最近 30 秒创建的回复任务，有记录则只做去重登记、不生成新回复。冷却依据入队时间，重启后仍有效。
+- **连续触发**：单聊和群聊的每条新指令消息均独立入队，不设置基于会话、指令或绑定状态的本地回复冷却。相同文本的多条消息拥有不同 `msg_id`，应各回复一次；平台重复推送同一 `msg_id` 时仍通过事务去重。队列总容量、原消息时效和平台明确返回的限流规则继续适用。
 
 ### 6.2 投递调度器（`delivery.py`）
 
