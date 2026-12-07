@@ -11,14 +11,11 @@
 收到成功回复后，可以调用现有 HTTP 接口：
 
 ```sh
-curl --request POST 'http://127.0.0.1:8765/v1/messages' \
-  --header "Authorization: Bearer $SENDER_API_TOKEN" \
-  --header 'Content-Type: application/json' \
-  --header 'Idempotency-Key: notice-001' \
-  --data '{"target":"123456789","text":"任务完成"}'
+curl 'http://127.0.0.1:8765/v1/messages' \
+  --json '{"target":"123456789","text":"任务完成"}'
 ```
 
-`202` 表示入队，用返回的任务 ID 查询 `GET /v1/messages/{id}`，最终 `sent` 表示 QQ 确认发送。每条新通知使用不同的幂等键；重试同一条通知沿用原键。
+`--json` 自动使用 POST 并设置 JSON 请求头。调用方无需提供 Token 或幂等键。`202` 表示入队，用返回的任务 ID 查询 `GET /v1/messages/{id}`，最终 `sent` 表示 QQ 确认发送；查询结果也不需要 Token。每次普通 POST 创建新通知，需要重试去重时再传可选的 `Idempotency-Key`。
 
 ## 行为约定
 

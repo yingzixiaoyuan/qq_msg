@@ -147,7 +147,7 @@ sender/
 | `qq_app_id` | `QQ_APP_ID`, `AppID` | 非空字符串 | 必填 |
 | `qq_app_secret` | `QQ_APP_SECRET`, `AppSecret` | 非空字符串 | 必填 |
 | `qq_api_base_url` | `QQ_API_BASE_URL` | `https://` 或测试用 `http://127.0.0.1` URL，去末尾 `/` | `https://api.bot.qq.com` |
-| `api_token` | `SENDER_API_TOKEN` | 非空字符串，建议 ≥ 16 字符 | 必填 |
+| `api_token` | `SENDER_API_TOKEN` | 可选的管理接口密钥，配置时须为可见 ASCII 字符串 | 空字符串 |
 | `bind_host` | `SENDER_BIND_HOST` | 首版固定仅允许 `127.0.0.1`（非 `127.0.0.1` 拒绝启动） | `127.0.0.1` |
 | `port` | `SENDER_PORT` | 整数 `1..65535` | `8765` |
 | `data_dir` | `SENDER_DATA_DIR` | 展开 `~` 并转为绝对路径，自动创建且校验可写 | `~/.local/share/sender` |
@@ -554,7 +554,7 @@ stateDiagram-v2
 
 - 监听地址：固定 `http://127.0.0.1:{SENDER_PORT}`（默认 `8765`）。
 - 请求体上限：`client_max_size = 16 * 1024`（16 KiB），超限返回 `413`。
-- 鉴权：除 `/health/live` 与 `/health/ready` 外，均校验 `Authorization: Bearer <SENDER_API_TOKEN>`，使用 `hmac.compare_digest` 常量时间比对，失败返回 `401`。
+- 鉴权：健康检查、`POST /v1/messages` 和 `GET /v1/messages/{id}` 无需 Token。仅在配置了 `SENDER_API_TOKEN` 时保护其余管理接口，使用 `hmac.compare_digest` 校验 `Authorization: Bearer <SENDER_API_TOKEN>`，失败返回 `401`；未配置时管理接口也免鉴权。QQ Token 仍由后端自动获取和刷新，不向调用方暴露。
 - 统一错误响应体与固定错误 `code` 约定：
   ```json
   {
@@ -566,12 +566,12 @@ stateDiagram-v2
 
 | HTTP 状态 | `code` | 含义 |
 | --- | --- | --- |
-| `401` | `UNAUTHORIZED` | 缺少或错误的 Bearer API Token |
+| `401` | `UNAUTHORIZED` | 配置了管理密钥的管理接口缺少或携带错误 Token |
 | `403` | `TARGET_UNAVAILABLE` | 目标已停用、退群/删好友或拒收主动消息 |
 | `404` | `NOT_FOUND` | 目标候选、别名或任务 ID 不存在（限定当前 AppID） |
 | `409` | `CONFLICT` / `IDEMPOTENCY_CONFLICT` | 别名冲突、候选已绑定、或同幂等键但请求内容不同 |
 | `413` | `PAYLOAD_TOO_LARGE` | 请求体超过 16 KiB |
-| `422` | `INVALID_ARGUMENT` | 缺少幂等键、JSON 非法、字段缺失或文本超 2000 字符 |
+| `422` | `INVALID_ARGUMENT` | 显式幂等键非法、JSON 非法、字段缺失或文本超 2000 字符 |
 | `429` | `QUEUE_FULL` | 活跃待发任务已达容量上限 |
 | `503` | `SERVICE_UNAVAILABLE` | 服务正在停机、数据库不可用或 readiness 未就绪 |
 
@@ -581,7 +581,7 @@ stateDiagram-v2
    - 返回 `200`：`{"alive": true}`
 2. **`GET /health/ready`**（无鉴权）
    - 服务未停机、数据库可用且网关处于 `ready` 返回 `200`：`{"ready": true}`；否则返回 `503`：`{"ready": false}`。
-3. **`GET /v1/status`**（需鉴权，数据按当前 `app_id` 统计）
+3. **`GET /v1/status`**（配置管理密钥时鉴权，数据按当前 `app_id` 统计）
    - 返回 `200`：
      ```json
      {
@@ -593,21 +593,22 @@ stateDiagram-v2
        "last_error": {"category": "rate_limit", "qq_err_code": 40034100, "at": "..."}
      }
      ```
-4. **`GET /v1/targets`**（需鉴权，仅返回当前 `app_id`）
+4. **`GET /v1/targets`**（配置管理密钥时鉴权，仅返回当前 `app_id`）
    - 查询参数 `pending`：
      - 缺省（不传）：返回全部（含待绑定与已绑定）；
      - `pending=true`：仅返回 `bound_at IS NULL` 的候选；
      - `pending=false`：仅返回 `bound_at IS NOT NULL` 的已绑定对象；
      - 其他非法值返回 `422`。
    - 返回 `200`：`{"items": [{"id": "tgt_...", "target_type": "c2c", "openid": "...", "alias": "me", "local_enabled": true, "relation_state": "active", "proactive_state": "unknown", "first_seen_at": "...", "last_seen_at": "...", "bound_at": "..."}]}`
-5. **`POST /v1/targets/bind`**（需鉴权，限定当前 `app_id`）
+5. **`POST /v1/targets/bind`**（配置管理密钥时鉴权，限定当前 `app_id`）
    - 请求：`{"candidate_id": "tgt_...", "alias": "me"}`（`alias` 校验正则 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`）。
    - 原子语义：在同一写事务中校验候选属于当前 `app_id` 且尚未绑定、别名未被占用，并**原子设置 `alias`、`bound_at = now` 且 `local_enabled = 1`**（绑定后立即可用，与需求 F03 一致）。
    - 成功返回 `201` 与目标详情；候选不存在或不属于当前 `app_id` 返回 `404`；别名冲突或候选已绑定返回 `409`。
-6. **`PATCH /v1/targets/{alias}`**（需鉴权，限定当前 `app_id`）
+6. **`PATCH /v1/targets/{alias}`**（配置管理密钥时鉴权，限定当前 `app_id`）
    - 请求：`{"local_enabled": false}`。
    - 成功返回 `200` 与更新后的目标详情；不存在返回 `404`。
-7. **`POST /v1/messages`**（需鉴权 + 必填 Header `Idempotency-Key`，长度 `1..128`）
+7. **`POST /v1/messages`**（无需鉴权；Header `Idempotency-Key` 可选，显式提供时长度 `1..128`）
+   - 未提供去重键时生成 `auto_<UUID>`，每次 POST 都是新通知，不按正文或接收人合并。成功响应头 `Idempotency-Key` 返回实际使用的键；显式键的校验和重试语义保持不变。若未传键且未收到响应，再次 POST 会创建新通知，后端不推断它是否为重试。
    - 可选 URL query：`?openid=A&openid=B` 或 `?openid=A,B`。该模式只接收 `{"text":"..."}`，单聊 OpenID 共 1–100 个，重复去除；接收人须已绑定且启用，未知对象 `404`，未绑定/停用/拒收/范围外对象 `403`，任一失败整批不入队。其他 query、混用正文 `target`、空值或非法格式返回 `422`。
    - OpenID 模式在同一事务检查每个人和整批容量（保留回复预留量），创建独立消息任务及批次记录。`202` 返回 `{"items":[{"openid":"A","id":"msg_...","status":"queued"},...]}`；相同幂等键重试返回 `200` 和每个原任务当前元数据。接收人按 OpenID 排序输出。单个 OpenID 也使用 `items` 格式。
    - OpenID 模式的 `request_hash` 使用规范化 JSON `{"openids":sorted(set(openids)),"text":text}` 的 SHA-256。别名单发与批量共享请求键空间；跨模式复用或正文/接收人集合改变返回 `409`。批量入队不保证所有 QQ 投递同时成功，结果逐个任务查询。完整示例见[批量接口说明](batch-messages.md)。
@@ -618,7 +619,7 @@ stateDiagram-v2
      - 首次入队：`202` `{"id": "msg_...", "status": "queued"}`
      - 相同幂等键且内容一致：`200`，返回与 `GET /v1/messages/{id}` 相同结构的完整任务元数据（包含 `id`、`status`、`target_alias`、`attempts`、`qq_msg_id`、`error_category` 等）
      - 相同幂等键但内容不同：`409`（`IDEMPOTENCY_CONFLICT`）
-8. **`GET /v1/messages/{id}`**（需鉴权，限定当前 `app_id`）
+8. **`GET /v1/messages/{id}`**（无需鉴权，限定当前 `app_id`）
    - 成功返回 `200`：
      ```json
      {
@@ -641,8 +642,9 @@ stateDiagram-v2
 ### 7.3 命令行入口（`cli.py`）
 
 - `sender serve`：前台启动完整服务进程。
-- `sender status` / `sender targets list [--pending]` / `sender targets bind <candidate_id> --alias <alias>` / `sender targets disable <alias>` / `sender targets enable <alias>` / `sender send --target <alias> --text <text> --key <idempotency_key>` / `sender message get <id>`：
+- `sender status` / `sender targets list [--pending]` / `sender targets bind <candidate_id> --alias <alias>` / `sender targets disable <alias>` / `sender targets enable <alias>` / `sender send --target <alias> --text <text> [--key <idempotency_key>]` / `sender message get <id>`：
   - 仅作为本地 HTTP 客户端请求 `http://127.0.0.1:{SENDER_PORT}`，不建立 QQ 连接、不直连 SQLite。
+  - `send` 和 `message get` 不发送 Authorization；`status` 和 `targets` 仅在配置了管理密钥时携带。`send --key` 可选，省略时由服务生成新通知的键。
   - 退出码约定：成功 `0`，参数错误 `2`，业务/HTTP 错误 `1`。
 
 ---

@@ -79,7 +79,7 @@ QQ 事件接收不要求公网 IP、域名、端口映射或公网回调地址�
 
 启动顺序：读取配置 → 校验配置 → 打开数据库及检查单实例锁 → 启动本地状态接口 → 启动机器人连接 → 启动发送任务处理。
 
-- 缺少 AppID、AppSecret 或本地 API 密钥时，启动失败并指出缺少的配置名，不输出密钥值。
+- 缺少 AppID 或 AppSecret 时，启动失败并指出缺少的配置名，不输出密钥值。QQ Token 由后端获取和续期；本地管理密钥可选，通知调用方无需提供 Token。
 - 数据目录不可写、数据库迁移失败、端口占用或同一数据目录已有实例时，清楚报错并退出。
 - 数据库迁移完成前不接受业务请求；迁移失败不得创建一个空库假装恢复。
 - 登录成功后记录机器人名称和连接状态；只有收到有效就绪事件后才进入 `ready` 状态。
@@ -155,7 +155,7 @@ QQ API 使用 `user_openid`、`group_openid`，不能把普通 QQ 号或群号�
 ### F05：队列、幂等与发送结果
 
 - 请求通过校验后先写入 SQLite，事务提交成功才返回 `202 Accepted`。
-- 每个主动通知请求必须携带 `Idempotency-Key`，同一个 AppID 内至少保留 7 天。
+- 主动通知请求的 `Idempotency-Key` 可选。不传时后端生成独立请求键，每次 POST 创建新通知，相同内容也不合并；成功响应头返回实际使用的键。键在同一个 AppID 内至少保留 7 天。
 - 相同键和相同请求体返回原任务，不重复发送；相同键但请求内容不同返回 `409`。
 - 批量幂等内容同时包含 URL 中的接收人集合与正文，忽略接收人顺序和重复值。批量与别名单发共享当前 AppID 的幂等键空间，跨模式复用键返回 `409`。
 - 对已有幂等键先校验请求一致性并返回原记录，不能因对象后来停用而新建任务。
@@ -212,25 +212,23 @@ QQ API 使用 `user_openid`、`group_openid`，不能把普通 QQ 号或群号�
 
 默认地址：`http://127.0.0.1:8765`。以下接口名称是本项目规划，不是 QQ 平台接口。
 
-业务接口统一使用 `Authorization: Bearer <SENDER_API_TOKEN>`；密钥只通过环境或本地配置加载，不放 URL。
+发送通知、查询结果和健康检查无需鉴权。`SENDER_API_TOKEN` 为可选的管理密钥；配置后，状态、候选列表、绑定和停启用接口使用 `Authorization: Bearer <SENDER_API_TOKEN>`，未配置时管理接口也无需鉴权。QQ AppID、AppSecret 与 QQ Token 只在后端维护，调用方不需要这些凭证。
 
 | 方法与路径 | 功能 | 鉴权 | 主要返回 |
 | --- | --- | --- | --- |
 | `GET /health/live` | 进程是否存活 | 不需要，只返回简单布尔值 | `200` |
 | `GET /health/ready` | 数据库及机器人是否就绪 | 不需要，不返回标识和凭证 | 就绪 `200`，否则 `503` |
-| `GET /v1/status` | 查看详细状态 | 需要 | `200` |
-| `GET /v1/targets` | 查看候选和已绑定对象 | 需要 | `200` |
-| `POST /v1/targets/bind` | 绑定候选与别名 | 需要 | `201` |
-| `PATCH /v1/targets/{alias}` | 启用或停用对象 | 需要 | `200` |
-| `POST /v1/messages` | 提交主动通知 | 需要，另需幂等键 | 首次 `202`；重复请求返回原任务 `200` |
-| `GET /v1/messages/{id}` | 查询任务 | 需要 | `200`，不存在 `404` |
+| `GET /v1/status` | 查看详细状态 | 配置管理密钥时需要 | `200` |
+| `GET /v1/targets` | 查看候选和已绑定对象 | 配置管理密钥时需要 | `200` |
+| `POST /v1/targets/bind` | 绑定候选与别名 | 配置管理密钥时需要 | `201` |
+| `PATCH /v1/targets/{alias}` | 启用或停用对象 | 配置管理密钥时需要 | `200` |
+| `POST /v1/messages` | 提交主动通知 | 不需要；幂等键可选 | 新通知 `202`；原键重试返回原任务 `200` |
+| `GET /v1/messages/{id}` | 查询任务 | 不需要 | `200`，不存在 `404` |
 
 通知请求示例：
 
 ```http
 POST /v1/messages
-Authorization: Bearer <本地密钥>
-Idempotency-Key: backup-20261207-complete
 Content-Type: application/json
 
 {
@@ -261,7 +259,7 @@ sender targets list [--pending]
 sender targets bind <candidate_id> --alias <alias>
 sender targets disable <alias>
 sender targets enable <alias>
-sender send --target <alias> --text <text> --key <idempotency_key>
+sender send --target <alias> --text <text> [--key <idempotency_key>]
 sender message get <message_id>
 ```
 
@@ -288,7 +286,7 @@ sender message get <message_id>
 | `QQ_APP_ID`（兼容 `AppID`） | 是 | 已创建机器人的 AppID |
 | `QQ_APP_SECRET`（兼容 `AppSecret`） | 是 | 机器人 AppSecret |
 | `QQ_API_BASE_URL` | 否 | 默认 `https://api.bot.qq.com`，用于未来切换或本地 mock 测试 |
-| `SENDER_API_TOKEN` | 是 | 本地管理和通知接口密钥 |
+| `SENDER_API_TOKEN` | 否 | 可选的本地管理接口密钥；发送和结果查询无需提供 |
 | `SENDER_BIND_HOST` | 否 | 首版固定为 `127.0.0.1`，非回环地址拒绝启动 |
 | `SENDER_PORT` | 否 | `8765` |
 | `SENDER_DATA_DIR` | 否 | 用户数据目录，例如 `~/.local/share/sender`，使用绝对路径 |

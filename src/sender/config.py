@@ -102,8 +102,8 @@ def _number(values, key, default, minimum, maximum, *, cast=int):
 
 def _local(values) -> LocalSettings:
     token = values.get("SENDER_API_TOKEN", "").strip()
-    if not token or not re.fullmatch(r"[!-~]+", token):
-        raise ConfigError("缺失或无效的配置：SENDER_API_TOKEN")
+    if token and not re.fullmatch(r"[!-~]+", token):
+        raise ConfigError("无效的配置：SENDER_API_TOKEN")
     if values.get("SENDER_BIND_HOST", "127.0.0.1").strip() != "127.0.0.1":
         raise ConfigError("无效的配置：SENDER_BIND_HOST 必须为 127.0.0.1")
     return LocalSettings(token, _number(values, "SENDER_PORT", 8765, 1, 65535))

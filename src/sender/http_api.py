@@ -54,7 +54,7 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
     @web.middleware
     async def guard(request, handler):
         try:
-            if request.path not in {"/health/live", "/health/ready"}:
+            if settings.api_token and handler not in (live, ready, enqueue, message):
                 headers = request.headers.getall("Authorization", [])
                 if len(headers) != 1 or not hmac.compare_digest(headers[0].encode("utf-8", "surrogateescape"), expected):
                     raise OperationError(401, "UNAUTHORIZED", "本地 API 密钥无效")
@@ -123,8 +123,9 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
 
     async def enqueue(request):
         keys = request.headers.getall("Idempotency-Key", [])
-        if len(keys) != 1 or not re.fullmatch(r"[!-~]{1,128}", keys[0]):
+        if keys and (len(keys) != 1 or not re.fullmatch(r"[!-~]{1,128}", keys[0])):
             raise invalid("Idempotency-Key 须为 1–128 个可见 ASCII 字符")
+        key = keys[0] if keys else f"auto_{uuid4().hex}"
         if set(request.query) - {"openid"}:
             raise invalid("发送接口仅支持 openid 查询参数")
         openids = None
@@ -144,13 +145,13 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
         except UnicodeError:
             raise invalid("text 含有无效 Unicode 字符") from None
         if openids is not None:
-            code, result = await storage.call(Repository.enqueue_openids, openids, text, keys[0], datetime.now(UTC), allows)
+            code, result = await storage.call(Repository.enqueue_openids, openids, text, key, datetime.now(UTC), allows)
         else:
-            code, result = await storage.call(Repository.enqueue, _alias(body["target"]), text, keys[0],
+            code, result = await storage.call(Repository.enqueue, _alias(body["target"]), text, key,
                                               datetime.now(UTC), allows)
         if code == 429:
             raise OperationError(429, "QUEUE_FULL", "待发送队列已满")
-        return web.json_response(result, status=code)
+        return web.json_response(result, status=code, headers={"Idempotency-Key": key})
 
     async def message(request):
         return web.json_response(await storage.call(Repository.message, request.match_info["id"]))

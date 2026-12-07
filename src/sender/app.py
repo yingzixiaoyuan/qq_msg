@@ -65,8 +65,6 @@ async def run_service(
     settings: Settings, options: ServiceOptions, *, stop: asyncio.Event,
     register_token: Callable[[str], None] | None = None,
 ) -> bool:
-    if not settings.local.api_token:
-        raise ConfigError("缺失或无效的配置：SENDER_API_TOKEN")
     stopping = Event()
     with _instance_lock(settings), service_log(settings):
         try:

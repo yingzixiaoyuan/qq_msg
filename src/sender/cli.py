@@ -35,8 +35,9 @@ def _parser() -> argparse.ArgumentParser:
     bind.add_argument("--alias", required=True)
     for action in ("enable", "disable"):
         target_actions.add_parser(action).add_argument("alias")
-    for field in ("target", "text", "key"):
+    for field in ("target", "text"):
         send.add_argument(f"--{field}", required=True)
+    send.add_argument("--key", help="可选的重试去重键；不传则每次创建新通知")
     message_actions = message.add_subparsers(dest="action", required=True)
     message_actions.add_parser("get").add_argument("message_id")
     probe.add_argument("--confirm-live", action="store_true", help="已确认测试对象和授权，允许连接非模拟地址")
@@ -104,7 +105,9 @@ def _options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Probe
 
 async def _run_client(args: argparse.Namespace) -> int:
     local = load_local_settings(env_file=args.env_file)
-    headers = {"Authorization": f"Bearer {local.api_token}"}
+    headers = {}
+    if local.api_token and args.command in {"status", "targets"}:
+        headers["Authorization"] = f"Bearer {local.api_token}"
     method, body = "GET", None
     if args.command == "status":
         path = "/v1/status"
@@ -115,9 +118,10 @@ async def _run_client(args: argparse.Namespace) -> int:
     elif args.command == "send":
         path = "/v1/messages"
         method, body = "POST", {"target": args.target, "text": args.text}
-        if not 1 <= len(args.key) <= 128 or not all("!" <= c <= "~" for c in args.key):
-            raise ConfigError("幂等键须为 1–128 个可见 ASCII 字符")
-        headers["Idempotency-Key"] = args.key
+        if args.key is not None:
+            if not 1 <= len(args.key) <= 128 or not all("!" <= c <= "~" for c in args.key):
+                raise ConfigError("幂等键须为 1–128 个可见 ASCII 字符")
+            headers["Idempotency-Key"] = args.key
     elif args.action == "list":
         path = "/v1/targets?pending=true" if args.pending else "/v1/targets"
     elif args.action == "bind":

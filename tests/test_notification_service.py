@@ -176,36 +176,41 @@ async def test_chat_bind_then_http_send_survives_migration(serve, qq_mock, tmp_p
         return ws
 
     async def send(request):
+        assert request.headers["Authorization"] == "QQBot mock-access-token"
         posts.append((request.path, await request.json()))
         return web.json_response({"id": "qq-result"})
 
     settings = await serve(qq_mock(socket=socket, send=send))
-    local = LocalSettings("mock-local-token", unused_tcp_port)
+    local = LocalSettings(port=unused_tcp_port)
     settings = replace(settings, local=local, data_dir=tmp_path, global_send_interval_sec=0.1,
                        target_send_interval_sec=0.1)
-    async with aiohttp.ClientSession(local.base_url, headers={"Authorization": f"Bearer {local.api_token}"}) as client:
+    client_env = tmp_path / "client.env"
+    client_env.write_text(f"SENDER_PORT={local.port}\n")
+    async with aiohttp.ClientSession(local.base_url) as client:
         async with running(settings):
             rows = await wait_for_request(client, "/v1/targets?pending=false",
                                           lambda code, data: code == 200 and len(data["items"]) == 1)
             assert rows["items"][0]["alias"] == "123456789"
             assert rows["items"][0]["openid"] == "user"
             sent = await request(client, "POST", "/v1/messages", expected=202,
-                                 headers={"Idempotency-Key": "first"},
                                  json={"target": "123456789", "text": "first notice"})
             await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
+            cli_sent = await cli(client_env, "send", "--target", "123456789", "--text", "CLI notice")
+            delivered = await wait_for_request(client, f"/v1/messages/{cli_sent['id']}", lambda _, data: data["status"] == "sent")
+            assert await cli(client_env, "message", "get", cli_sent["id"]) == delivered
         migrated = tmp_path / "migrated"
         migrated.mkdir()
         shutil.copy2(tmp_path / "sender.db", migrated / "sender.db")
         async with running(replace(settings, data_dir=migrated)):
             await wait_for_request(client, "/health/ready", lambda code, _: code == 200)
             sent = await request(client, "POST", "/v1/messages", expected=202,
-                                 headers={"Idempotency-Key": "second"},
                                  json={"target": "123456789", "text": "second notice"})
             await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
     assert posts == [
         ("/v2/users/user/messages", {"msg_type": 0, "msg_id": "private-msg-2", "msg_seq": 1,
                                      "content": "绑定成功：123456789\n发送通知时将 target 设为 123456789。"}),
         ("/v2/users/user/messages", {"msg_type": 0, "content": "first notice"}),
+        ("/v2/users/user/messages", {"msg_type": 0, "content": "CLI notice"}),
         ("/v2/users/user/messages", {"msg_type": 0, "content": "second notice"}),
     ]
 

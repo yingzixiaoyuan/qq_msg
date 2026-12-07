@@ -20,11 +20,11 @@ conda run -n sender python -m pytest -q -W error
 
 ## 凭证配置
 
-在 `.envrc` 配置 `QQ_APP_ID`、`QQ_APP_SECRET` 和 `SENDER_API_TOKEN`。后者是本机 HTTP 密钥，可用 `openssl rand -hex 32` 生成。已有 `.envrc` 时，在原文件中补齐缺项。[配置示例](.env.example)
+在后端 `.envrc` 配置 `QQ_APP_ID` 和 `QQ_APP_SECRET`，QQ Access Token 由后端自动获取与续期。调用方发送通知或查询结果无需提供 Token。可选的 `SENDER_API_TOKEN` 仅用于保护状态、对象列表、绑定和停启用等管理接口，留空时管理接口也无需鉴权。[配置示例](.env.example)
 
 - 配置文件支持简单赋值和 `export`。进程环境优先于配置文件，同一来源内 `QQ_APP_ID` / `QQ_APP_SECRET` 优先于 `AppID` / `AppSecret`。
 - `make start` 默认读取 `.envrc`。直接运行 `sender` 时，用 `--env-file` 指定文件。省略该参数时只尝试读取当前目录的 `.env`。
-- `serve` 需要三项凭证。`status`、`targets`、`send` 和 `message get` 只读取本地 API 密钥和端口。`probe` 只需要 QQ 凭证。
+- `serve` 和 `probe` 需要 QQ 的 AppID、AppSecret。`send`、`message get` 只需要本地 API 地址；`status`、`targets` 在配置了管理密钥时读取该密钥。
 - 本地接口固定监听 `127.0.0.1`，默认端口 `8765`。`SENDER_DATA_DIR` 默认是 `~/.local/share/sender`，数据库和日志分别位于其中的 `sender.db`、`logs/sender.log`。
 
 ## 启动与验收
@@ -45,7 +45,7 @@ sender --env-file .envrc status
 sender --env-file .envrc targets list --pending
 sender --env-file .envrc targets bind <单聊候选ID> --alias me
 sender --env-file .envrc targets bind <群聊候选ID> --alias ops_group
-sender --env-file .envrc send --target me --text '备份完成' --key backup-run-001
+sender --env-file .envrc send --target me --text '备份完成'
 sender --env-file .envrc message get <发送返回的任务ID>
 ```
 
@@ -58,28 +58,27 @@ sender --env-file .envrc message get <发送返回的任务ID>
 ### URL 指定一个或多个 OpenID
 
 ```sh
-curl --request POST 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
-  --header "Authorization: Bearer $SENDER_API_TOKEN" \
-  --header 'Content-Type: application/json' \
-  --header 'Idempotency-Key: batch-notice-001' \
-  --data '{"text":"任务完成"}'
+curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
+  --json '{"text":"任务完成"}'
 ```
 
-也支持 `?openid=OPENID_A,OPENID_B`；仅一个接收人时写 `?openid=OPENID_A`。填真实单聊 OpenID，可从鉴权后的 `GET /v1/targets` 查询；此参数不接受 QQ 号别名或群标识。接收人须已绑定且启用，每次最多 100 个，重复标识只投递一次。正文只含 `text`，返回 `{"items":[{"openid":"...","id":"msg_...","status":"queued"},...]}`。
+也支持 `?openid=OPENID_A,OPENID_B`；仅一个接收人时写 `?openid=OPENID_A`。`--json` 自动使用 POST 并设置 JSON 请求头。填真实单聊 OpenID，可从管理接口 `GET /v1/targets` 查询（按管理密钥配置鉴权）；此参数不接受 QQ 号别名或群标识。接收人须已绑定且启用，每次最多 100 个，重复标识只投递一次。正文只含 `text`，返回 `{"items":[{"openid":"...","id":"msg_...","status":"queued"},...]}`。
 
-所有接收人校验通过且队列有足够容量才整批入队；QQ 投递结果按人独立查询。用相同幂等键和相同接收人集合、正文重试会返回原任务，即使参数顺序不同也不会重复发送。详见[批量接口说明](doc/batch-messages.md)。
+所有接收人校验通过且队列有足够容量才整批入队；QQ 投递结果按人独立查询。默认每次 POST 都创建新通知，同样内容也可重复发送。详见[批量接口说明](doc/batch-messages.md)。
 
 ### 调用方如何判断结果
 
-本机程序可向 `POST /v1/messages` 提交 `{"target":"me","text":"备份完成"}`，附上 `Content-Type: application/json`、`Authorization: Bearer <本地密钥>` 和 `Idempotency-Key: <业务任务唯一键>`。首次 `202` 表示已入队。使用同一个键和相同内容重试时返回原任务，用相同键提交不同内容返回 `409`。队列满时返回 `429`，重试时继续使用同一个键。其他接口见设计文档第 7 节。[HTTP 接口约定](doc/design.md#7-本地-http-api-与-cli-详细契约)
+本机程序可向 `POST /v1/messages` 提交 JSON `{"target":"me","text":"备份完成"}`，无需 `Authorization` 或 `Idempotency-Key`。`202` 表示已入队。
 
-通过 `GET /v1/messages/{id}` 查询最终状态。`sent` 表示 QQ 接口确认并返回平台消息 ID，`failed` 或 `expired` 可查看 `error_category` 和 `qq_err_code`。`unknown` 表示需要核对 QQ 会话里的实际投递情况，服务会停止自动重投。
+`Idempotency-Key` 是可选的重试去重标识：仅在希望重试同一条通知时携带，同键、同接收人和正文返回原任务 `200`，不同内容返回 `409`。省略时服务生成新键并在响应头 `Idempotency-Key` 中返回；相同正文的不同 POST 不会被合并。CLI 的 `--key` 同样可省略。其他接口见 [HTTP 接口约定](doc/design.md#7-本地-http-api-与-cli-详细契约)。
+
+通过 `GET /v1/messages/{id}` 查询最终状态，同样无需 Token。`sent` 表示 QQ 接口确认并返回平台消息 ID，`failed` 或 `expired` 可查看 `error_category` 和 `qq_err_code`。`unknown` 表示需要核对 QQ 会话里的实际投递情况，服务会停止自动重投。
 
 群 @ 回复使用本次 @ 消息的 `d.id` 作为 `msg_id`，并发送 `msg_seq=1`。群主动通知有独立权限。真号探测中，测试群的被动回复成功，主动发送返回 `40034105`，服务会将这个错误记录为 `failed` / `permission`。测试单聊的主动发送已在探测中通过。
 
 ## 常驻和迁移
 
-使用本机进程管理器时，将项目目录设为工作目录，用 Conda `sender` 环境中 `sender` 的绝对路径执行 `sender serve --env-file /absolute/path/sender.env`。设置失败重启间隔和适当的重试上限，停止信号使用 `SIGTERM`，留出至少 15 秒。进程管理器可检查 `GET /health/live` 和 `GET /health/ready`，详细状态通过鉴权接口查询。退出期间可能错过新的 QQ 事件，本地队列只恢复已经入库的任务。
+使用本机进程管理器时，将项目目录设为工作目录，用 Conda `sender` 环境中 `sender` 的绝对路径执行 `sender serve --env-file /absolute/path/sender.env`。设置失败重启间隔和适当的重试上限，停止信号使用 `SIGTERM`，留出至少 15 秒。进程管理器可检查 `GET /health/live` 和 `GET /health/ready`，详细状态通过管理接口查询。退出期间可能错过新的 QQ 事件，本地队列只恢复已经入库的任务。
 
 迁移时停止旧服务，备份并复制 `sender.db`，若还存在 `sender.db-wal`、`sender.db-shm`，将配套文件一并复制。新机器重新安装 Conda 环境和项目，单独传输配置并更新 `SENDER_DATA_DIR`，使用同一 AppID 启动。若配置了 QQ 出口 IP 白名单，也要更新。核对绑定、任务和 `ready` 后再切换本机调用方。当前使用 SQLite v2，首次打开 v1 库时自动生成同目录 `sender.db.v1-*.bak` 备份，并在事务中增加批次表；其他不兼容版本会保留原库并报错。旧代码不能读取 v2 库；若要回退，先停止新实例，核对并保留升级后新增任务，再使用升级前备份，不直接覆盖正在使用的数据库。
 

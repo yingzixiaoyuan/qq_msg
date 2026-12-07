@@ -42,7 +42,7 @@ async def batch_api(serve, tmp_path):
             await add_target(storage, now, openid)
         app = create_http(LocalSettings("local-key"), storage, SimpleNamespace(), asyncio.Event(), allows=allow)
         endpoint = await serve(app)
-        async with aiohttp.ClientSession(endpoint.qq_api_base_url, headers={"Authorization": "Bearer local-key"}) as client:
+        async with aiohttp.ClientSession(endpoint.qq_api_base_url) as client:
             yield storage, client, now
 
 
@@ -103,7 +103,6 @@ async def test_batch_invalid_request_never_queues(batch_api, query, body):
 
 async def test_batch_checks_every_recipient_before_queueing(batch_api):
     storage, client, now = batch_api
-    await post(client, "?openid=user-a,user-b", auth="Bearer wrong", expected=401)
     await post(client, "?openid=user-a,user-b", key="", expected=422)
     await post(client, "?openid=user-a,unknown", expected=404)
     await add_target(storage, now, "pending", bound=False)
@@ -114,6 +113,45 @@ async def test_batch_checks_every_recipient_before_queueing(batch_api):
         await storage.call(Repository.receive, QQEvent(event_type, TargetType.C2C, "user-b", {}), None, now)
         await post(client, "?openid=user-a,user-b", expected=403)
     assert (await storage.call(Repository.status))["queue"]["queued"] == 0
+
+
+@pytest.mark.parametrize(("query", "body", "recipients"), [
+    ("", {"target": "user-a", "text": "same notice"}, 1),
+    ("?openid=user-a,user-b", {"text": "same notice"}, 2),
+])
+async def test_simple_posts_get_distinct_tasks_and_optional_retry_key(batch_api, query, body, recipients):
+    storage, client, _ = batch_api
+
+    async def submit():
+        async with client.post("/v1/messages" + query, json=body) as response:
+            assert response.status == 202
+            return response.headers["Idempotency-Key"], await response.json()
+
+    results = await asyncio.gather(*(submit() for _ in range(3)))
+    assert len({key for key, _ in results}) == 3
+    ids = [item["id"] for _, data in results for item in data.get("items", [data])]
+    assert len(set(ids)) == 3 * recipients
+    assert (await storage.call(Repository.status))["queue"]["queued"] == 3 * recipients
+    key, original = results[0]
+    retried = await post(client, query, key=key, body=body, expected=200)
+    assert [item["id"] for item in retried.get("items", [retried])] == [
+        item["id"] for item in original.get("items", [original])
+    ]
+    async with client.get(f"/v1/messages/{ids[0]}") as response:
+        assert response.status == 200
+        assert (await response.json())["id"] == ids[0]
+    async with client.get("/v1/messages/nonexistent") as response:
+        assert response.status == 404
+    # A configured management key still protects target discovery and mutation.
+    async with client.get("/v1/targets") as response:
+        assert response.status == 401
+    async with client.patch("/v1/targets/user-a", json={"local_enabled": False}) as response:
+        assert response.status == 401
+    async with client.get("/v1/targets", headers={"Authorization": "Bearer local-key"}) as response:
+        assert response.status == 200
+    async with client.post("/v1/messages" + query, json=body,
+                           headers=[("Idempotency-Key", "first"), ("Idempotency-Key", "second")]) as response:
+        assert response.status == 422
 
 
 async def test_batch_capacity_scope_and_insert_failure_are_atomic(tmp_path):
