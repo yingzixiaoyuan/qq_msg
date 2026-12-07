@@ -154,10 +154,10 @@ class Repository:
             WHERE app_id=? AND status IN {_WAITING} AND expires_at<=?
         """, (now, self.app_id, now))
 
-    def _has_room(self, now: str, *, reserve: int = 0) -> bool:
+    def _has_room(self, now: str, *, reserve: int = 0, needed: int = 1) -> bool:
         self._expire(now)
         count = self._one(f"SELECT COUNT(*) FROM messages WHERE app_id=? AND status IN {_ACTIVE}")[0]
-        return count < self.limit - reserve
+        return count + needed <= self.limit - reserve
 
     def _enqueue(self, target, content, now, expires, *, source_id=None, key=None, digest=None) -> str:
         task_id = f"msg_{uuid4().hex}"
@@ -174,6 +174,8 @@ class Repository:
         body = json.dumps({"target": alias, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(body.encode()).hexdigest()
         with self._write(admitting=True):
+            if self._one("SELECT id FROM message_batches WHERE app_id=? AND idempotency_key=?", key):
+                raise OperationError(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于不同请求")
             existing = self._one("SELECT id,request_hash FROM messages WHERE app_id=? AND idempotency_key=?", key)
             if existing:
                 if existing["request_hash"] != digest:
@@ -190,6 +192,50 @@ class Repository:
             task_id = self._enqueue(target, text, stamp(now), stamp(now + timedelta(seconds=self.ttl)),
                                     key=key, digest=digest)
             return 202, {"id": task_id, "status": "queued"}
+
+    def enqueue_openids(self, openids: list[str], text: str, key: str, now: datetime, allows) -> tuple[int, dict]:
+        # Recipient order and repetitions do not change the logical request.
+        openids = sorted(set(openids))
+        body = json.dumps({"openids": openids, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        at = stamp(now)
+        with self._write(admitting=True):
+            if self._one("SELECT id FROM messages WHERE app_id=? AND idempotency_key=?", key):
+                raise OperationError(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于不同请求")
+            existing = self._one("SELECT id,request_hash FROM message_batches WHERE app_id=? AND idempotency_key=?", key)
+            if existing:
+                if existing["request_hash"] != digest:
+                    raise OperationError(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于不同请求")
+                rows = self._execute("""
+                    SELECT m.id,m.target_openid FROM message_batch_items i
+                    JOIN messages m ON (m.app_id,m.id)=(i.app_id,i.message_id)
+                    WHERE i.app_id=? AND i.batch_id=? ORDER BY i.position
+                """, existing["id"]).fetchall()
+                return 200, {"items": [{"openid": row["target_openid"], **self.message(row["id"])} for row in rows]}
+
+            targets = []
+            for openid in openids:
+                target = self._one("SELECT * FROM targets WHERE app_id=? AND target_type='c2c' AND openid=?", openid)
+                if target is None:
+                    raise OperationError(404, "NOT_FOUND", "存在未发现的单聊接收对象，整批未入队")
+                if target["bound_at"] is None or not self._available(target) or not allows(TargetType.C2C, openid):
+                    raise OperationError(403, "TARGET_UNAVAILABLE", "存在未绑定、停用或不可用的接收对象，整批未入队")
+                targets.append(target)
+            if not self._has_room(at, reserve=self.reserve, needed=len(targets)):
+                return 429, {}
+
+            batch_id = f"batch_{uuid4().hex}"
+            self.db.execute("""
+                INSERT INTO message_batches(id,app_id,idempotency_key,request_hash,created_at) VALUES (?,?,?,?,?)
+            """, (batch_id, self.app_id, key, digest, at))
+            items = []
+            for position, target in enumerate(targets):
+                task_id = self._enqueue(target, text, at, stamp(now + timedelta(seconds=self.ttl)))
+                self.db.execute("""
+                    INSERT INTO message_batch_items(app_id,batch_id,position,message_id) VALUES (?,?,?,?)
+                """, (self.app_id, batch_id, position, task_id))
+                items.append({"openid": target["openid"], "id": task_id, "status": "queued"})
+            return 202, {"items": items}
 
     def receive(self, event: QQEvent, reply: CommandReply | None, now: datetime) -> None:
         at = stamp(now)
@@ -314,7 +360,21 @@ class Repository:
                     AND status IN ('sent','failed','unknown','expired')
                 ))
             """, week, month)
-            self._execute(f"DELETE FROM messages WHERE app_id=? AND created_at<=? AND status IN {_TERMINAL}", month)
+            # Retain a batch and all its items until every delivery has finished.
+            self._execute(f"""
+                DELETE FROM message_batches WHERE app_id=? AND created_at<=? AND NOT EXISTS (
+                    SELECT 1 FROM message_batch_items i
+                    JOIN messages m ON (m.app_id,m.id)=(i.app_id,i.message_id)
+                    WHERE i.app_id=message_batches.app_id AND i.batch_id=message_batches.id
+                    AND m.status NOT IN {_TERMINAL}
+                )
+            """, month)
+            self._execute(f"""
+                DELETE FROM messages WHERE app_id=? AND created_at<=? AND status IN {_TERMINAL}
+                AND NOT EXISTS (
+                    SELECT 1 FROM message_batch_items i WHERE i.app_id=messages.app_id AND i.message_id=messages.id
+                )
+            """, month)
             self._execute("""
                 DELETE FROM targets WHERE app_id=? AND bound_at IS NULL AND last_seen_at<=? AND NOT EXISTS (
                     SELECT 1 FROM messages WHERE messages.app_id=targets.app_id AND messages.target_id=targets.id
@@ -342,17 +402,21 @@ class Storage:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not tables:
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            batch_schema = Path(__file__).with_name("batch_schema.sql").read_text(encoding="utf-8")
             with db:
-                db.executescript("BEGIN IMMEDIATE;\n" + schema)
-                db.execute("INSERT INTO schema_version VALUES (1,?)", (stamp(datetime.now(UTC)),))
+                db.executescript("BEGIN IMMEDIATE;\n" + schema + "\n" + batch_schema)
+                db.execute("INSERT INTO schema_version VALUES (2,?)", (stamp(datetime.now(UTC)),))
+            versions = [2]
         else:
             if "schema_version" not in tables:
                 raise ConfigError("SQLite 数据库缺少 schema_version")
             versions = [row[0] for row in db.execute("SELECT version FROM schema_version ORDER BY version")]
-            if versions != [1]:
+            if versions not in ([1], [2]):
                 raise ConfigError("SQLite 数据库版本与当前程序不兼容")
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
             raise ConfigError("SQLite 数据库完整性检查失败")
+        if versions == [1]:
+            self._migrate_v1(db, database)
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise ConfigError("SQLite 无法启用 WAL")
         db.execute("PRAGMA synchronous=NORMAL")
@@ -361,6 +425,24 @@ class Storage:
         repo.recover(now)
         repo.cleanup(now)
         return repo
+
+    @staticmethod
+    def _migrate_v1(db: sqlite3.Connection, database: Path) -> None:
+        backup_path = database.with_name(f"sender.db.v1-{uuid4().hex}.bak")
+        try:
+            os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            backup = sqlite3.connect(backup_path)
+            try:
+                db.backup(backup)
+            finally:
+                backup.close()
+        except OSError:
+            raise ConfigError("无法备份 SQLite v1，已取消升级") from None
+        schema = Path(__file__).with_name("batch_schema.sql").read_text(encoding="utf-8")
+        with db:
+            db.executescript("BEGIN IMMEDIATE;\n" + schema)
+            db.execute("UPDATE schema_version SET version=2,applied_at=? WHERE version=1", (stamp(datetime.now(UTC)),))
+        log.info("SQLite schema migrated from v1 to v2; backup=%s", backup_path.name)
 
     async def __aenter__(self):
         try:

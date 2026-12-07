@@ -6,7 +6,7 @@
 选型背景：[QQ 机器人接入调研与技术选型记录](qq-bot-integration.md)  
 审查修订依据：[文档审查记录](review-2026-12-07.md)
 
-首版实现与验证状态：[交付记录](delivery-status.md)。以下描述当前 SQLite v1 实现；真实平台验收状态单独记录，不由离线测试替代。
+首版实现与验证状态：[交付记录](delivery-status.md)。当前使用 SQLite v2，保留 v1 基础表并增加批次表；真实平台验收状态单独记录，不由离线测试替代。
 
 ## 1. 设计目标与架构概览
 
@@ -123,7 +123,7 @@ sender/
 | `models.py` | 枚举（`TargetType`、`MessageMode`、`MessageStatus`、`ConnectionState`、`SendOutcome`）、dataclass 与异常基类 | 无 |
 | `config.py` | 从环境变量与 `.env` 加载并校验配置，输出不可变 `Settings` | `models` |
 | `logging_setup.py` | 脱敏过滤（屏蔽 `Authorization`、`AppSecret`、`access_token`、`SENDER_API_TOKEN`）与 `RotatingFileHandler` | `config` |
-| `storage.py` | 单工作线程 SQLite v1 建表/校验、原子事务封装（AppID 隔离、幂等、去重、容量、状态流转、清理） | `models` |
+| `storage.py` | 单工作线程 SQLite v2 建表/校验、v1 备份升级、原子事务封装（AppID 隔离、单发/批量幂等、去重、容量、状态流转、清理） | `models` |
 | `qq_auth.py` | `POST /app/getAppAccessToken` 鉴权、缓存、临时/永久错误区分与 `asyncio.Lock` 并发刷新 | `config`, `models` |
 | `qq_api.py` | `GET /gateway`、`POST /v2/users|groups/.../messages`、`allow_redirects=False` 与 `err_code` 决策表 | `config`, `models`, `qq_auth` |
 | `qq_gateway.py` | WS 生命周期、握手超时、心跳、`acked_seq` 续传、关闭码分类与标准化事件分发 | `config`, `models`, `qq_auth`, `qq_api` |
@@ -341,11 +341,11 @@ stateDiagram-v2
   PRAGMA busy_timeout = 2000;
   ```
 - **迁移流程**：
-  1. 空库在事务中初始化 Schema v1；已有库必须包含 `schema_version` 且版本记录为 `[1]`。
-  2. 当前仅支持 v1，版本不兼容或缺少版本信息时直接报错退出，**绝不覆盖或新建空库**；启动执行 `quick_check` 和外键完整性检查。
-  3. 首版没有历史版本升级路径。将来引入新 Schema 时，须先通过 SQLite online backup API 备份，再在单个事务中执行迁移 SQL 并更新版本号；迁移失败时中止启动。
+  1. 空库在事务中执行 `schema.sql` 和 `batch_schema.sql`，初始化 Schema v2；已有库必须包含 `schema_version`，版本记录为 `[1]` 或 `[2]`。
+  2. 其他版本不兼容或缺少版本信息时直接报错退出，**绝不覆盖或新建空库**；启动执行 `quick_check` 和外键完整性检查。
+  3. v1 库先通过 SQLite backup API 生成同目录 `sender.db.v1-<随机ID>.bak`（权限 0600），再在单个事务中执行 `batch_schema.sql` 并更新版本号为 2；失败回滚并中止启动。升级前的绑定和任务保留。
 
-### 5.2 表结构 DDL（v1，含 AppID 复合外键强隔离）
+### 5.2 基础表结构 DDL（v1 沿用，含 AppID 复合外键强隔离）
 
 ```sql
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -380,7 +380,7 @@ CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- 严格单调入队次序，用于同目标 FIFO 决胜
     id TEXT NOT NULL UNIQUE,                 -- 对外暴露任务 ID，例如 msg_01...
     app_id TEXT NOT NULL,
-    idempotency_key TEXT,                    -- 主动通知必填；被动回复为 NULL（由 received_events 去重）
+    idempotency_key TEXT,                    -- 别名单发的请求键；批量通知在 message_batches 保存请求键
     request_hash TEXT,                       -- SHA-256(canonical_json(target, text))
     mode TEXT NOT NULL CHECK (mode IN ('proactive', 'reply')),
     target_id TEXT NOT NULL,                 -- 创建时关联的 targets.id
@@ -427,6 +427,8 @@ CREATE TABLE IF NOT EXISTS received_events (
 CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_id, received_at);
 ```
 
+v2 增加 `message_batches`（AppID、请求键、规范化请求哈希、创建时间）和 `message_batch_items`（批次、顺序、消息 ID），DDL 见 [batch_schema.sql](../src/sender/batch_schema.sql)。批量任务的 `messages.idempotency_key` 为 NULL，由批次统一去重；别名单发仍使用原有列。批次与消息通过 AppID 复合外键隔离。
+
 ### 5.3 AppID 隔离与关键原子事务边界
 
 **全局 AppID 隔离原则**：所有业务查询、绑定、状态修改、容量统计、队列调度、发送前检查、崩溃恢复与状态汇报均强制附带 `WHERE app_id = :current_app_id`。更换 `QQ_APP_ID` 后，旧 AppID 的绑定、候选和队列不会被新 AppID 读取、绑定或发送。
@@ -459,7 +461,7 @@ CREATE INDEX IF NOT EXISTS idx_received_events_app_time ON received_events (app_
    - 启动完成数据库迁移后、投递协程启动前，将当前 `app_id` 下遗留的 `status = 'sending'` 批量更新为 `status = 'unknown'`, `error_category = 'process_crash_during_send'`，绝不盲目重投。
 5. **数据留存清理（后台每小时执行一次，且不依赖 WS 在线）**：
    - 正文清理：创建超过 7 天且已处于终态（`sent/failed/unknown/expired`）的消息，将在线库的 `content = NULL`, `content_purged_at = now`（保留 `idempotency_key` 与 `request_hash`，不破坏幂等窗口；注：此项指在线表字段清空，不承诺对历史 WAL/迁移备份文件做物理擦除）。由于配置约束 `message_ttl_seconds <= 7 天` 且离线也会定时执行过期扫描，待发任务不会越过 7 天留存窗口。
-   - 元数据清理：创建超过 30 天的终态消息，先清理引用它的 `received_events` 记录，再物理删除。
+   - 元数据清理：创建超过 30 天的终态消息，先清理引用它的 `received_events` 记录，再物理删除。批次仅在超过 30 天且所有成员任务终态时删除批次和关联，再删任务；仍有未完成任务时保留整批元数据，避免幂等重试只返回部分接收人。
    - 去重表清理：`received_events` 超过 7 天的记录物理删除。
    - 未绑定候选清理：`bound_at IS NULL` 且 `last_seen_at` 超过 7 天且无关联 `messages` 的候选记录物理删除。
 
@@ -606,6 +608,10 @@ stateDiagram-v2
    - 请求：`{"local_enabled": false}`。
    - 成功返回 `200` 与更新后的目标详情；不存在返回 `404`。
 7. **`POST /v1/messages`**（需鉴权 + 必填 Header `Idempotency-Key`，长度 `1..128`）
+   - 可选 URL query：`?openid=A&openid=B` 或 `?openid=A,B`。该模式只接收 `{"text":"..."}`，单聊 OpenID 共 1–100 个，重复去除；接收人须已绑定且启用，未知对象 `404`，未绑定/停用/拒收/范围外对象 `403`，任一失败整批不入队。其他 query、混用正文 `target`、空值或非法格式返回 `422`。
+   - OpenID 模式在同一事务检查每个人和整批容量（保留回复预留量），创建独立消息任务及批次记录。`202` 返回 `{"items":[{"openid":"A","id":"msg_...","status":"queued"},...]}`；相同幂等键重试返回 `200` 和每个原任务当前元数据。接收人按 OpenID 排序输出。单个 OpenID 也使用 `items` 格式。
+   - OpenID 模式的 `request_hash` 使用规范化 JSON `{"openids":sorted(set(openids)),"text":text}` 的 SHA-256。别名单发与批量共享请求键空间；跨模式复用或正文/接收人集合改变返回 `409`。批量入队不保证所有 QQ 投递同时成功，结果逐个任务查询。完整示例见[批量接口说明](batch-messages.md)。
+   - 未提供 OpenID query 时保持下列别名单发约定：
    - 请求：`{"target": "me", "text": "..."}`（`text` 为字符串、去除前后空白后非空、长度 ≤ 2000 Unicode 字符，不截断）。
    - `request_hash` 计算：`SHA-256(json.dumps({"target": target, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True))`。
    - 响应：
@@ -647,7 +653,7 @@ stateDiagram-v2
 
 1. 加载并校验配置（`config.py`）→ 初始化脱敏日志（`logging_setup.py`）。
 2. 确保 `data_dir` 可写并获取 `sender.lock` 单实例排他锁。
-3. 启动单工作线程 `Storage`，初始化或校验 Schema v1，对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）及留存清理。
+3. 启动单工作线程 `Storage`，初始化或校验 Schema v2；已有 v1 先备份升级，再对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）及留存清理。
 4. 创建共享 `aiohttp.ClientSession` 及 `QQAuth` / `QQApi` / `QQGateway`。
 5. 启动本地 HTTP 服务（此时 `/health/live` 返回 `200`，`/health/ready` 返回 `503`）。
 6. 启动 WebSocket 网关、投递调度和定期维护协程；网关收到 `READY` 后 `/health/ready` 返回 `200`，Token 维护协程开始按有效期提前刷新。

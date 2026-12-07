@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- 严格单调入队次序，用于同目标 FIFO 决胜
     id TEXT NOT NULL UNIQUE,                 -- 对外暴露任务 ID，例如 msg_01...
     app_id TEXT NOT NULL,
-    idempotency_key TEXT,                    -- 主动通知必填；被动回复为 NULL（由 received_events 去重）
+    idempotency_key TEXT,                    -- 别名单发的请求键；批量通知在 message_batches 保存请求键
     request_hash TEXT,                       -- SHA-256(canonical_json(target, text))
     mode TEXT NOT NULL CHECK (mode IN ('proactive', 'reply')),
     target_id TEXT NOT NULL,                 -- 创建时关联的 targets.id

@@ -17,6 +17,7 @@ from .targets import ALIAS_HELP, valid_alias
 
 log = logging.getLogger(__name__)
 _REQUEST_LIMIT = 16 * 1024
+_MAX_OPENIDS = 100
 
 
 def invalid(message: str) -> OperationError:
@@ -124,7 +125,17 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
         keys = request.headers.getall("Idempotency-Key", [])
         if len(keys) != 1 or not re.fullmatch(r"[!-~]{1,128}", keys[0]):
             raise invalid("Idempotency-Key 须为 1–128 个可见 ASCII 字符")
-        body = await _body(request, "target", "text")
+        if set(request.query) - {"openid"}:
+            raise invalid("发送接口仅支持 openid 查询参数")
+        openids = None
+        if "openid" in request.query:
+            openids = [value for part in request.query.getall("openid") for value in part.split(",")]
+            if not 1 <= len(openids) <= _MAX_OPENIDS or any(
+                re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) is None for value in openids
+            ):
+                raise invalid("openid 须为 1–100 个单聊标识，每个由 1–128 个字母、数字、下划线或连字符组成")
+        fields = ("text",) if openids is not None else ("target", "text")
+        body = await _body(request, *fields)
         text = body["text"]
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
             raise invalid("text 须为 1–2000 个字符且包含非空白内容")
@@ -132,8 +143,11 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
             text.encode("utf-8")
         except UnicodeError:
             raise invalid("text 含有无效 Unicode 字符") from None
-        code, result = await storage.call(Repository.enqueue, _alias(body["target"]), text, keys[0],
-                                          datetime.now(UTC), allows)
+        if openids is not None:
+            code, result = await storage.call(Repository.enqueue_openids, openids, text, keys[0], datetime.now(UTC), allows)
+        else:
+            code, result = await storage.call(Repository.enqueue, _alias(body["target"]), text, keys[0],
+                                              datetime.now(UTC), allows)
         if code == 429:
             raise OperationError(429, "QUEUE_FULL", "待发送队列已满")
         return web.json_response(result, status=code)

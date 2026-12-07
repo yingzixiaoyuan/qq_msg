@@ -210,6 +210,52 @@ async def test_chat_bind_then_http_send_survives_migration(serve, qq_mock, tmp_p
     ]
 
 
+async def test_batch_openids_send_to_each_user_once_after_restart(serve, qq_mock, tmp_path, unused_tcp_port):
+    posts = []
+    events = [message(TargetType.C2C, openid, f"/bind {alias}", seq=seq)
+              for seq, openid, alias in ((2, "user-a", "111111"), (3, "user-b", "222222"))]
+
+    async def socket(request):
+        ws, _ = await open_ws(request)
+        await online(ws)
+        for event in events:
+            await ws.send_json(event)
+        await answer_heartbeats(ws)
+        return ws
+
+    async def send(request):
+        body = await request.json()
+        posts.append((request.path, body))
+        if body["content"] == "batch notice" and request.match_info["openid"] == "user-b":
+            return web.json_response({"code": 40054013}, status=403)
+        return web.json_response({"id": "qq-result"})
+
+    settings = await serve(qq_mock(socket=socket, send=send))
+    local = LocalSettings("mock-local-token", unused_tcp_port)
+    settings = replace(settings, local=local, data_dir=tmp_path, global_send_interval_sec=0.1,
+                       target_send_interval_sec=0.1)
+    async with aiohttp.ClientSession(local.base_url, headers={"Authorization": f"Bearer {local.api_token}"}) as client:
+        async with running(settings):
+            await wait_for_request(client, "/v1/targets?pending=false", lambda code, data: code == 200 and len(data["items"]) == 2)
+            batch = await request(client, "POST", "/v1/messages?openid=user-b&openid=user-a&openid=user-a", expected=202,
+                                  headers={"Idempotency-Key": "batch-key"}, json={"text": "batch notice"})
+            assert [item["openid"] for item in batch["items"]] == ["user-a", "user-b"]
+            for item, final in zip(batch["items"], ("sent", "failed")):
+                result = await wait_for_request(client, f"/v1/messages/{item['id']}", lambda _, data: data["status"] == final)
+                assert result["attempts"] == 1
+        async with running(settings):
+            await wait_for_request(client, "/health/ready", lambda code, _: code == 200)
+            retried = await request(client, "POST", "/v1/messages?openid=user-a,user-b",
+                                    headers={"Idempotency-Key": "batch-key"}, json={"text": "batch notice"})
+            assert [item["id"] for item in retried["items"]] == [item["id"] for item in batch["items"]]
+            assert [item["status"] for item in retried["items"]] == ["sent", "failed"]
+    assert len(posts) == 4
+    assert [(path, body) for path, body in posts if "msg_id" not in body] == [
+        ("/v2/users/user-a/messages", {"msg_type": 0, "content": "batch notice"}),
+        ("/v2/users/user-b/messages", {"msg_type": 0, "content": "batch notice"}),
+    ]
+
+
 async def test_service_rejects_second_instance_and_occupied_port(serve, qq_mock, tmp_path, unused_tcp_port):
     async def socket(request):
         ws, _ = await open_ws(request)
