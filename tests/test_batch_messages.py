@@ -101,6 +101,32 @@ async def test_batch_invalid_request_never_queues(batch_api, query, body):
     assert (await storage.call(Repository.status))["queue"]["queued"] == 0
 
 
+@pytest.mark.parametrize("raw", [
+    pytest.param(b"\xff", id="invalid-leading-byte"),
+    pytest.param(b'{"text":"\xff"}', id="invalid-byte-in-json-string"),
+])
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/v1/messages?target=user-a"),
+    ("POST", "/v1/messages?openid=user-a"),
+    ("POST", "/v1/targets/bind"),
+    ("PATCH", "/v1/targets/user-a"),
+])
+async def test_invalid_utf8_returns_json_client_error_without_mutation(batch_api, raw, method, path):
+    storage, client, _ = batch_api
+    targets_before = await storage.call(Repository.targets, None)
+    async with client.request(method, path, data=raw, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer local-key",
+    }) as response:
+        assert response.status == 422
+        assert response.content_type == "application/json"
+        error = await response.json()
+    assert error["code"] == "INVALID_ARGUMENT"
+    assert error["message"] == "请求体须为 JSON 对象"
+    assert error["request_id"].startswith("req_")
+    assert (await storage.call(Repository.status))["queue"]["queued"] == 0
+    assert await storage.call(Repository.targets, None) == targets_before
+
+
 async def test_batch_checks_every_recipient_before_queueing(batch_api):
     storage, client, now = batch_api
     await post(client, "?openid=user-a,user-b", key="", expected=422)
