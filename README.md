@@ -187,6 +187,18 @@ curl 'http://127.0.0.1:8765/v1/interactions?after=0&limit=100'
 
 ## 接收对象管理
 
+### 用 QQ 号作为本地接收别名
+
+候选 ID 可通过 `sender --env-file .envrc targets list --pending` 或鉴权后的 `GET /v1/targets?pending=true` 查询。目标用户先与机器人建立好友关系并发送一条消息，服务从事件中取得其 OpenID。确认候选对应的实际会话后，可以把目标 QQ 号作为别名绑定一次：
+
+```sh
+sender --env-file .envrc targets bind <单聊候选ID> --alias <目标QQ号>
+```
+
+以后向 `POST /v1/messages?target=<目标QQ号>` 提交 `{"text":"任务完成"}` 即可，无需提供 Token 或幂等键。这里的 QQ 号是人工指定的本地别名，服务仍按绑定的 OpenID 投递；没有这次绑定时，填写 QQ 号会返回对象不存在。
+
+官方[用户信息接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)可按 OpenID 查询昵称、头像和主动消息接收开关，同样需要已有 OpenID。当前公开文档未提供 QQ 号转 OpenID 的查询接口，不能通过普通 QQ 号直接发现任意用户。Sender 当前的候选列表展示本地发现记录，尚未接入该昵称/头像查询接口。
+
 ### 在单聊中绑定
 
 `/bind me` 会从当前消息取得发送者 OpenID，登记、绑定并启用接收人，无需提前发送 `/ping`。别名为 1–64 个字母、数字、下划线或连字符，以字母或数字开头。
