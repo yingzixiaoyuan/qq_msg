@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from .commands import CommandReply
 from .config import Settings
-from .models import ConfigError, QQEvent, SendResult, TargetType
+from .message_content import message_body
+from .models import ConfigError, QQEvent, QQInteraction, SendResult, TargetType
 
 log = logging.getLogger(__name__)
 _ACTIVE = "('queued', 'retry_wait', 'sending')"
@@ -125,7 +126,7 @@ class Repository:
 
     def message(self, task_id: str) -> dict:
         row = self._one("""
-            SELECT id,target_alias,mode,status,attempts,qq_msg_id,error_category,
+            SELECT id,target_alias,mode,message_type,status,attempts,qq_msg_id,error_category,
                    qq_err_code,qq_trace_id,created_at,updated_at,expires_at
             FROM messages WHERE app_id=? AND id=?
         """, task_id)
@@ -160,6 +161,7 @@ class Repository:
         return count + needed <= self.limit - reserve
 
     def _enqueue(self, target, content, now, expires, *, source_id=None, key=None, digest=None) -> str:
+        body = message_body(content)
         task_id = f"msg_{uuid4().hex}"
         self.db.execute("""
             INSERT INTO messages(id,app_id,idempotency_key,request_hash,mode,target_id,target_alias,
@@ -167,11 +169,14 @@ class Repository:
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)
         """, (task_id, self.app_id, key, digest, "proactive" if source_id is None else "reply",
               target["id"], target["alias"], target["target_type"], target["openid"], source_id,
-              None if source_id is None else 1, content, now, expires, now, now))
+              None if source_id is None else 1, body.get("text", ""), now, expires, now, now))
+        if set(body) != {"text"}:
+            self.db.execute("UPDATE messages SET message_type=?,payload_json=? WHERE app_id=? AND id=?",
+                            (body.get("type", "text"), json.dumps(body, ensure_ascii=False), self.app_id, task_id))
         return task_id
 
-    def enqueue(self, alias: str, text: str, key: str, now: datetime, allows) -> tuple[int, dict]:
-        body = json.dumps({"target": alias, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    def enqueue(self, alias: str, text: str | dict, key: str, now: datetime, allows) -> tuple[int, dict]:
+        body = json.dumps({"target": alias, **message_body(text)}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(body.encode()).hexdigest()
         with self._write(admitting=True):
             if self._one("SELECT id FROM message_batches WHERE app_id=? AND idempotency_key=?", key):
@@ -193,10 +198,10 @@ class Repository:
                                     key=key, digest=digest)
             return 202, {"id": task_id, "status": "queued"}
 
-    def enqueue_openids(self, openids: list[str], text: str, key: str, now: datetime, allows) -> tuple[int, dict]:
+    def enqueue_openids(self, openids: list[str], text: str | dict, key: str, now: datetime, allows) -> tuple[int, dict]:
         # Recipient order and repetitions do not change the logical request.
         openids = sorted(set(openids))
-        body = json.dumps({"openids": openids, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        body = json.dumps({"openids": openids, **message_body(text)}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(body.encode()).hexdigest()
         at = stamp(now)
         with self._write(admitting=True):
@@ -236,6 +241,34 @@ class Repository:
                 """, (self.app_id, batch_id, position, task_id))
                 items.append({"openid": target["openid"], "id": task_id, "status": "queued"})
             return 202, {"items": items}
+
+    def receive_interaction(self, event: QQInteraction, now: datetime) -> bool:
+        with self._write(admitting=True):
+            inserted = self.db.execute("""
+                INSERT OR IGNORE INTO interactions(app_id,id,interaction_type,target_type,target_openid,
+                    user_openid,button_id,button_data,received_at) VALUES (?,?,?,?,?,?,?,?,?)
+            """, (self.app_id, event.id, event.interaction_type, event.target_type, event.target_openid,
+                  event.user_openid, event.button_id, event.button_data, stamp(now))).rowcount
+            if not inserted:
+                # Dispatches are serial. A replay of an unfinished ACK means its result was lost;
+                # do not retry it or let it block the polling cursor until the process restarts.
+                self.db.execute("""
+                    UPDATE interactions SET ack_status='unknown' WHERE app_id=? AND id=? AND ack_status='attempting'
+                """, (self.app_id, event.id))
+            return bool(inserted)
+
+    def finish_interaction(self, interaction_id: str, status: str) -> None:
+        with self._write():
+            self.db.execute("UPDATE interactions SET ack_status=? WHERE app_id=? AND id=?",
+                            (status, self.app_id, interaction_id))
+
+    def interactions(self, after: int, limit: int) -> list[dict]:
+        return [dict(row) for row in self._execute("""
+            SELECT seq,id,interaction_type,target_type,target_openid,user_openid,button_id,button_data,
+                   received_at,ack_status FROM interactions WHERE app_id=?1 AND seq>?2 AND ack_status!='attempting'
+            AND seq<COALESCE((SELECT MIN(seq) FROM interactions WHERE app_id=?1 AND ack_status='attempting'),
+                            9223372036854775807) ORDER BY seq LIMIT ?3
+        """, after, limit)]
 
     def receive(self, event: QQEvent, reply: CommandReply | None, now: datetime) -> None:
         at = stamp(now)
@@ -279,6 +312,7 @@ class Repository:
 
     def recover(self, now: datetime) -> None:
         with self._write():
+            self._execute("UPDATE interactions SET ack_status='unknown' WHERE app_id=? AND ack_status='attempting'")
             self.db.execute("""
                 UPDATE messages SET status='unknown',error_category='process_crash_during_send',updated_at=?
                 WHERE app_id=? AND status='sending'
@@ -350,9 +384,10 @@ class Repository:
         month = stamp(now - timedelta(days=30))
         with self._write():
             self._expire(at)
+            self._execute("DELETE FROM interactions WHERE app_id=? AND received_at<=?", week)
             self.db.execute(f"""
-                UPDATE messages SET content=NULL,content_purged_at=? WHERE app_id=? AND created_at<=?
-                AND status IN {_TERMINAL} AND content IS NOT NULL
+                UPDATE messages SET content=NULL,payload_json=NULL,content_purged_at=? WHERE app_id=? AND created_at<=?
+                AND status IN {_TERMINAL} AND (content IS NOT NULL OR payload_json IS NOT NULL)
             """, (at, self.app_id, week))
             self._execute("""
                 DELETE FROM received_events WHERE app_id=?1 AND (received_at<=?2 OR reply_message_id IN (
@@ -403,20 +438,21 @@ class Storage:
         if not tables:
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             batch_schema = Path(__file__).with_name("batch_schema.sql").read_text(encoding="utf-8")
+            rich_schema = Path(__file__).with_name("rich_schema.sql").read_text(encoding="utf-8")
             with db:
-                db.executescript("BEGIN IMMEDIATE;\n" + schema + "\n" + batch_schema)
-                db.execute("INSERT INTO schema_version VALUES (2,?)", (stamp(datetime.now(UTC)),))
-            versions = [2]
+                db.executescript("BEGIN IMMEDIATE;\n" + schema + "\n" + batch_schema + "\n" + rich_schema)
+                db.execute("INSERT INTO schema_version VALUES (3,?)", (stamp(datetime.now(UTC)),))
+            versions = [3]
         else:
             if "schema_version" not in tables:
                 raise ConfigError("SQLite 数据库缺少 schema_version")
             versions = [row[0] for row in db.execute("SELECT version FROM schema_version ORDER BY version")]
-            if versions not in ([1], [2]):
+            if versions not in ([1], [2], [3]):
                 raise ConfigError("SQLite 数据库版本与当前程序不兼容")
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("PRAGMA foreign_key_check").fetchone():
             raise ConfigError("SQLite 数据库完整性检查失败")
-        if versions == [1]:
-            self._migrate_v1(db, database)
+        if versions != [3]:
+            self._migrate(db, database, versions[0])
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise ConfigError("SQLite 无法启用 WAL")
         db.execute("PRAGMA synchronous=NORMAL")
@@ -427,8 +463,8 @@ class Storage:
         return repo
 
     @staticmethod
-    def _migrate_v1(db: sqlite3.Connection, database: Path) -> None:
-        backup_path = database.with_name(f"sender.db.v1-{uuid4().hex}.bak")
+    def _migrate(db: sqlite3.Connection, database: Path, version: int) -> None:
+        backup_path = database.with_name(f"sender.db.v{version}-{uuid4().hex}.bak")
         try:
             os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             backup = sqlite3.connect(backup_path)
@@ -437,12 +473,13 @@ class Storage:
             finally:
                 backup.close()
         except OSError:
-            raise ConfigError("无法备份 SQLite v1，已取消升级") from None
-        schema = Path(__file__).with_name("batch_schema.sql").read_text(encoding="utf-8")
+            raise ConfigError(f"无法备份 SQLite v{version}，已取消升级") from None
+        files = (["batch_schema.sql"] if version == 1 else []) + ["rich_schema.sql"]
+        schema = "\n".join(Path(__file__).with_name(name).read_text(encoding="utf-8") for name in files)
         with db:
             db.executescript("BEGIN IMMEDIATE;\n" + schema)
-            db.execute("UPDATE schema_version SET version=2,applied_at=? WHERE version=1", (stamp(datetime.now(UTC)),))
-        log.info("SQLite schema migrated from v1 to v2; backup=%s", backup_path.name)
+            db.execute("UPDATE schema_version SET version=3,applied_at=? WHERE version=?", (stamp(datetime.now(UTC)), version))
+        log.info("SQLite schema migrated from v%s to v3; backup=%s", version, backup_path.name)
 
     async def __aenter__(self):
         try:

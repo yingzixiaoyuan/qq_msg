@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .models import QQEvent, TargetType
+from .models import QQEvent, QQInteraction, TargetType
 
 log = logging.getLogger(__name__)
 _MESSAGES = {"C2C_MESSAGE_CREATE": TargetType.C2C, "GROUP_AT_MESSAGE_CREATE": TargetType.GROUP}
@@ -99,4 +99,31 @@ def parse_dispatch(
         message_type=message_type if type(message_type) is int else None,
         timestamp=_timestamp(data.get("timestamp")) if is_message else None,
         sender_openid=identifier(author.get("member_openid")) if scene is TargetType.GROUP else openid,
+    )
+
+
+def parse_interaction(frame: dict[str, Any]) -> QQInteraction | None:
+    if frame.get("t") != "INTERACTION_CREATE" or not isinstance(frame.get("d"), dict):
+        return None
+    data = frame["d"]
+    interaction_id = identifier(data.get("id"))
+    kind = data.get("type")
+    if interaction_id is None or interaction_id in {".", ".."} or type(kind) is not int or kind not in {11, 12}:
+        return None
+    scene = data.get("scene")
+    if scene is None:
+        scene = {1: "group", 2: "c2c"}.get(data.get("chat_type")) if type(data.get("chat_type")) is int else None
+    if not isinstance(scene, str) or scene not in {"c2c", "group"}:
+        return None
+    target = identifier(data.get("user_openid" if scene == "c2c" else "group_openid"))
+    if not target or target in {".", ".."}:
+        return None
+    nested = data.get("data")
+    resolved = nested.get("resolved") if isinstance(nested, dict) else None
+    resolved = resolved if isinstance(resolved, dict) else {}
+    button_data = resolved.get("button_data")
+    return QQInteraction(
+        interaction_id, kind, TargetType(scene), target,
+        identifier(data.get("user_openid" if scene == "c2c" else "group_member_openid")),
+        identifier(resolved.get("button_id")), button_data if isinstance(button_data, str) else None,
     )

@@ -237,7 +237,7 @@ async def test_v1_database_upgrade_backs_up_and_preserves_pending_tasks(tmp_path
         assert (await storage.call(Repository.targets, False))[0]["alias"] == "me"
         assert (await storage.call(Repository.message, task_id))["status"] == "queued"
         with sqlite3.connect(tmp_path / "sender.db") as db:
-            assert db.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+            assert db.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
     backups = list(tmp_path.glob("sender.db.v1-*.bak"))
     assert len(backups) == 1 and backups[0].stat().st_mode & 0o777 == 0o600
     with sqlite3.connect(backups[0]) as db:

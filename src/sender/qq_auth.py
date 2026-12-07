@@ -19,11 +19,13 @@ _INVALID = re.compile(r"\b(?:invalid|incorrect|wrong|mismatch)\b|无效|错误|�
 _DENIED = re.compile(r"\b(?:permission[ _-]+denied|forbidden|app[ _-]+disabled)\b|无权限|权限不足|已封禁|已禁用", re.I)
 
 
-async def read_json_object(response: aiohttp.ClientResponse) -> dict[str, Any] | None:
+async def read_json_object(response: aiohttp.ClientResponse, *, allow_empty: bool = False) -> dict[str, Any] | None:
     # A normal EOF is different from a network-truncated body (ClientPayloadError).
     try:
         await response.content.readexactly(_MAX_JSON_BYTES + 1)
     except asyncio.IncompleteReadError as end:
+        if allow_empty and not end.partial.strip():
+            return {}
         try:
             value = json.loads(end.partial)
         except (ValueError, RecursionError):

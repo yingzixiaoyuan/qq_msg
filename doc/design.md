@@ -6,7 +6,7 @@
 选型背景：[QQ 机器人接入调研与技术选型记录](qq-bot-integration.md)  
 审查修订依据：[文档审查记录](review-2026-12-07.md)
 
-首版实现与验证状态：[交付记录](delivery-status.md)。当前使用 SQLite v2，保留 v1 基础表并增加批次表；真实平台验收状态单独记录，不由离线测试替代。
+首版实现与验证状态：[交付记录](delivery-status.md)。当前使用 SQLite v3，保留基础表和批次表，增加结构化消息及互动记录；真实平台验收状态单独记录，不由离线测试替代。
 
 ## 1. 设计目标与架构概览
 
@@ -123,14 +123,14 @@ sender/
 | `models.py` | 枚举（`TargetType`、`MessageMode`、`MessageStatus`、`ConnectionState`、`SendOutcome`）、dataclass 与异常基类 | 无 |
 | `config.py` | 从环境变量与 `.env` 加载并校验配置，输出不可变 `Settings` | `models` |
 | `logging_setup.py` | 脱敏过滤（屏蔽 `Authorization`、`AppSecret`、`access_token`、`SENDER_API_TOKEN`）与 `RotatingFileHandler` | `config` |
-| `storage.py` | 单工作线程 SQLite v2 建表/校验、v1 备份升级、原子事务封装（AppID 隔离、单发/批量幂等、去重、容量、状态流转、清理） | `models` |
+| `storage.py` | 单工作线程 SQLite v3 建表/校验、v1/v2 备份升级、原子事务封装（AppID 隔离、单发/批量幂等、去重、容量、状态流转、清理） | `models` |
 | `qq_auth.py` | `POST /app/getAppAccessToken` 鉴权、缓存、临时/永久错误区分与 `asyncio.Lock` 并发刷新 | `config`, `models` |
 | `qq_api.py` | `GET /gateway`、`POST /v2/users|groups/.../messages`、`allow_redirects=False` 与 `err_code` 决策表 | `config`, `models`, `qq_auth` |
 | `qq_gateway.py` | WS 生命周期、握手超时、心跳、`acked_seq` 续传、关闭码分类与标准化事件分发 | `config`, `models`, `qq_auth`, `qq_api` |
 | `targets.py` | 候选对象登记、人工绑定（原子启用）/停启用、好友/群管理事件状态维护 | `models`, `storage` |
 | `commands.py` | 校验 `message_type=0`、解析 `/ping` `/help` `/bind`、原消息 `timestamp` TTL 计算、生成回复或绑定意图；交由 `storage.py` 同事务执行绑定、去重入队 | `models`, `targets` |
 | `delivery.py` | 后台调度循环、独立过期扫描、严格同目标 FIFO、回复优先、频控、重试、`unknown` 判定与数据清理 | `config`, `models`, `storage`, `targets`, `qq_api` |
-| `http_api.py` | 本地 `aiohttp.web` 路由、Bearer 鉴权、请求体 16 KiB 限制与统一错误响应 | `config`, `models`, `storage`, `targets`, `delivery` |
+| `http_api.py` | 本地 `aiohttp.web` 路由、Bearer 鉴权、请求体 64 KiB 限制与统一错误响应 | `config`, `models`, `storage`, `targets`, `delivery` |
 | `app.py` | 单实例锁、组件装配、启动顺序、信号处理、`stopping` 门禁与 15 秒总预算优雅停机 | 以上全部业务模块 |
 | `cli.py` | `serve` 启动 `app.py`；其余子命令仅通过 HTTP 请求 `127.0.0.1:{port}` | `config`, `app` |
 
@@ -203,8 +203,10 @@ sender/
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | `GET` | `/gateway` | 获取 WSS 网关地址（返回 `{"url": "wss://..."}`） |
-| `POST` | `/v2/users/{user_openid}/messages` | 发送单聊主动/被动文本消息 |
-| `POST` | `/v2/groups/{group_openid}/messages` | 发送群聊主动/被动文本消息 |
+| `POST` | `/v2/users/{user_openid}/messages` | 发送单聊主动/被动消息 |
+| `POST` | `/v2/groups/{group_openid}/messages` | 发送群聊主动/被动消息 |
+| `POST` | `/v2/users/{user_openid}/files`、`/v2/groups/{group_openid}/files` | 上传公网 URL 媒体，固定 `srv_send_msg:false` |
+| `PUT` | `/interactions/{interaction_id}` | 应答按钮/快捷菜单互动 |
 
 所有请求头固定携带：`Authorization: QQBot {access_token}`、`Content-Type: application/json; charset=utf-8`，且发送 `POST` 显式设置 `allow_redirects=False`。
 
@@ -228,6 +230,8 @@ sender/
     "msg_seq": 1
   }
   ```
+
+消息体由 `message_content.py` 校验并转换：文本 `msg_type=0`，Markdown `2`，媒体 `7`，图文卡片 `8`；可附加键盘。媒体每目标独立上传，取得 `file_info` 后再发送；上传最多 60 秒，上传失败按发送前失败判断，最终发送不明确仍记 `unknown`。字段、限额与官方来源见[消息类型与按钮](message-types.md)。
 
 #### 超时、401 续期与链路追踪 ID
 
@@ -294,7 +298,7 @@ stateDiagram-v2
    - 调用 `qq_api.get_gateway_url()` 获取 `wss_url`（遇临时故障按退避重试，遇 `QQAuthPermanentError` 切 `failed`）。
    - WS 建连超时 15 秒；建连后等待首条 `Op 10 Hello` 超时 15 秒；发送 `Op 2 Identify` 或 `Op 6 Resume` 后等待 `READY` / `RESUMED` 超时 15 秒。任一阶段超时均关闭连接并进入带抖动的指数退避。
 3. **鉴权或续传**：
-   - 若无有效 `session_id` 或被要求丢弃旧会话：发送 `Op 2 Identify`（`token = "QQBot <access_token>"`、`intents = 33554432` 即 `1 << 25`、`shard = [0, 1]`）。
+   - 若无有效 `session_id` 或被要求丢弃旧会话：发送 `Op 2 Identify`（`token = "QQBot <access_token>"`、完整服务 `intents = (1 << 25) | (1 << 26)`（消息及互动事件），探测器仅订阅 `1 << 25`、`shard = [0, 1]`）。
    - 若已有有效 `session_id`：发送 `Op 6 Resume`（`token = "QQBot <access_token>"`、`session_id`、`seq = acked_seq`；若 `acked_seq is None` 则直接走 `Identify`）。
 4. **心跳任务**：
    - 收到 `Op 10 Hello` 后启动独立心跳协程，首次随机抖动 `0.5 * interval`，之后每隔 `heartbeat_interval` 发送 `{"op": 1, "d": recv_seq}`。
@@ -341,9 +345,11 @@ stateDiagram-v2
   PRAGMA busy_timeout = 2000;
   ```
 - **迁移流程**：
-  1. 空库在事务中执行 `schema.sql` 和 `batch_schema.sql`，初始化 Schema v2；已有库必须包含 `schema_version`，版本记录为 `[1]` 或 `[2]`。
+  1. 空库在事务中执行 `schema.sql`、`batch_schema.sql` 和 `rich_schema.sql`，初始化 Schema v3；已有库必须包含 `schema_version`，版本记录为 `[1]`、`[2]` 或 `[3]`。
   2. 其他版本不兼容或缺少版本信息时直接报错退出，**绝不覆盖或新建空库**；启动执行 `quick_check` 和外键完整性检查。
-  3. v1 库先通过 SQLite backup API 生成同目录 `sender.db.v1-<随机ID>.bak`（权限 0600），再在单个事务中执行 `batch_schema.sql` 并更新版本号为 2；失败回滚并中止启动。升级前的绑定和任务保留。
+  3. v1/v2 库先通过 SQLite backup API 生成同目录带原版本号的 `.bak`（权限 0600），再在单个事务中执行缺少的迁移并更新版本号为 3；失败回滚并中止启动。升级前的绑定、任务和文本幂等哈希保留。
+
+v3 迁移见 [rich_schema.sql](../src/sender/rich_schema.sql)：增加 `messages.message_type`、`payload_json` 和 `interactions`。富消息的规范化内容所有字段纳入请求哈希；正文和互动七天清理，消息元数据仍三十天清理。
 
 ### 5.2 基础表结构 DDL（v1 沿用，含 AppID 复合外键强隔离）
 
@@ -553,7 +559,7 @@ stateDiagram-v2
 ### 7.1 公共约定（`http_api.py`）
 
 - 监听地址：固定 `http://127.0.0.1:{SENDER_PORT}`（默认 `8765`）。
-- 请求体上限：`client_max_size = 16 * 1024`（16 KiB），超限返回 `413`。
+- 请求体上限：`client_max_size = 64 * 1024 + 1`（64 KiB），超限返回 `413`。
 - 鉴权：健康检查、`POST /v1/messages` 和 `GET /v1/messages/{id}` 无需 Token。仅在配置了 `SENDER_API_TOKEN` 时保护其余管理接口，使用 `hmac.compare_digest` 校验 `Authorization: Bearer <SENDER_API_TOKEN>`，失败返回 `401`；未配置时管理接口也免鉴权。QQ Token 仍由后端自动获取和刷新，不向调用方暴露。
 - 统一错误响应体与固定错误 `code` 约定：
   ```json
@@ -570,7 +576,7 @@ stateDiagram-v2
 | `403` | `TARGET_UNAVAILABLE` | 目标已停用、退群/删好友或拒收主动消息 |
 | `404` | `NOT_FOUND` | 目标候选、别名或任务 ID 不存在（限定当前 AppID） |
 | `409` | `CONFLICT` / `IDEMPOTENCY_CONFLICT` | 别名冲突、候选已绑定、或同幂等键但请求内容不同 |
-| `413` | `PAYLOAD_TOO_LARGE` | 请求体超过 16 KiB |
+| `413` | `PAYLOAD_TOO_LARGE` | 请求体超过 64 KiB |
 | `422` | `INVALID_ARGUMENT` | 显式幂等键非法、JSON 非法、字段缺失或文本超 2000 字符 |
 | `429` | `QUEUE_FULL` | 活跃待发任务已达容量上限 |
 | `503` | `SERVICE_UNAVAILABLE` | 服务正在停机、数据库不可用或 readiness 未就绪 |
@@ -609,10 +615,11 @@ stateDiagram-v2
    - 成功返回 `200` 与更新后的目标详情；不存在返回 `404`。
 7. **`POST /v1/messages`**（无需鉴权；Header `Idempotency-Key` 可选，显式提供时长度 `1..128`）
    - 未提供去重键时生成 `auto_<UUID>`，每次 POST 都是新通知，不按正文或接收人合并。成功响应头 `Idempotency-Key` 返回实际使用的键；显式键的校验和重试语义保持不变。若未传键且未收到响应，再次 POST 会创建新通知，后端不推断它是否为重试。
-   - 可选 URL query：`?openid=A&openid=B` 或 `?openid=A,B`。该模式只接收 `{"text":"..."}`，单聊 OpenID 共 1–100 个，重复去除；接收人须已绑定且启用，未知对象 `404`，未绑定/停用/拒收/范围外对象 `403`，任一失败整批不入队。其他 query、混用正文 `target`、空值或非法格式返回 `422`。
+   - 可选 URL query：`?openid=A&openid=B` 或 `?openid=A,B`。该模式接收消息内容字段（不含 `target`），例如 `{"text":"..."}`；所有消息类型均可批量发送。单聊 OpenID 共 1–100 个，重复去除；接收人须已绑定且启用，未知对象 `404`，未绑定/停用/拒收/范围外对象 `403`，任一失败整批不入队。其他 query、混用正文 `target`、空值或非法格式返回 `422`。
    - OpenID 模式在同一事务检查每个人和整批容量（保留回复预留量），创建独立消息任务及批次记录。`202` 返回 `{"items":[{"openid":"A","id":"msg_...","status":"queued"},...]}`；相同幂等键重试返回 `200` 和每个原任务当前元数据。接收人按 OpenID 排序输出。单个 OpenID 也使用 `items` 格式。
    - OpenID 模式的 `request_hash` 使用规范化 JSON `{"openids":sorted(set(openids)),"text":text}` 的 SHA-256。别名单发与批量共享请求键空间；跨模式复用或正文/接收人集合改变返回 `409`。批量入队不保证所有 QQ 投递同时成功，结果逐个任务查询。完整示例见[批量接口说明](batch-messages.md)。
-   - 未提供 OpenID query 时保持下列别名单发约定：
+   - 富消息沿用上述哈希算法，但将 `text` 替换为完整规范化内容字段；`type:text` 规范化为省略 `type`，保持旧文本重试兼容。
+   - 未提供 OpenID query 时按别名单发，以下为文本示例；其他类型见[消息类型与按钮](message-types.md)：
    - 请求：`{"target": "me", "text": "..."}`（`text` 为字符串、去除前后空白后非空、长度 ≤ 2000 Unicode 字符，不截断）。
    - `request_hash` 计算：`SHA-256(json.dumps({"target": target, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True))`。
    - 响应：
@@ -626,6 +633,7 @@ stateDiagram-v2
        "id": "msg_...",
        "target_alias": "me",
        "mode": "proactive",
+       "message_type": "text",
        "status": "sent",
        "attempts": 1,
        "qq_msg_id": "ROBOT1.0_...",
@@ -638,6 +646,10 @@ stateDiagram-v2
      }
      ```
    - 不存在或不属于当前 `app_id` 返回 `404`。
+
+9. **`GET /v1/interactions?after=0&limit=100`**（配置管理密钥时鉴权，限定当前 AppID）
+   - 返回 `items` 和 `next_after`；记录包含事件 ID、类型、会话及点击者 OpenID、按钮 ID/data、接收时间和应答结果，详见[点击查询契约](message-types.md#获取按钮点击)。
+   - 只处理需 ACK 的互动类型 11/12，使用 `d.id` 应答；先保存后应答，重放去重，失败不重复执行。未结束应答尝试的记录暂不暴露游标；重放/重启后以 `unknown` 释放。
 
 ### 7.3 命令行入口（`cli.py`）
 
@@ -655,7 +667,7 @@ stateDiagram-v2
 
 1. 加载并校验配置（`config.py`）→ 初始化脱敏日志（`logging_setup.py`）。
 2. 确保 `data_dir` 可写并获取 `sender.lock` 单实例排他锁。
-3. 启动单工作线程 `Storage`，初始化或校验 Schema v2；已有 v1 先备份升级，再对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）及留存清理。
+3. 启动单工作线程 `Storage`，初始化或校验 Schema v3；已有 v1/v2 先备份升级，再对当前 `app_id` 执行崩溃恢复（`sending -> unknown`）及留存清理。
 4. 创建共享 `aiohttp.ClientSession` 及 `QQAuth` / `QQApi` / `QQGateway`。
 5. 启动本地 HTTP 服务（此时 `/health/live` 返回 `200`，`/health/ready` 返回 `503`）。
 6. 启动 WebSocket 网关、投递调度和定期维护协程；网关收到 `READY` 后 `/health/ready` 返回 `200`，Token 维护协程开始按有效期提前刷新。
@@ -683,6 +695,6 @@ stateDiagram-v2
    - `qq_gateway.py`：本地 mock WS Server 验证 `Hello`/`READY` 握手超时、事件落盘失败时不推进 `acked_seq` 重连重放、`4006/4007` 无 `Op 9` 直接重走 `Identify`、`4014`/`4915` 停在 `failed`、缺字段事件不崩溃。
    - `commands.py`：非 `message_type=0` 忽略、延迟事件按 `d.timestamp + 55m` 判定过期不续命、缺失 `timestamp` 保守拦截。
    - `delivery.py`：**同目标旧任务 `retry_wait` 时新任务不插队且其他目标不被阻塞**、离线期间过期任务自动释放容量、日额度耗尽不按 60 秒循环打、回复优先。
-   - `http_api.py` & `app.py`：鉴权、16 KiB 限制、`bind` 原子启用、`pending` 三态过滤、`200` 幂等完整返回、停机信号到达时同时有 HTTP 提交 + QQ 指令 + 长时发送的 15 秒收口行为。
+   - `http_api.py` & `app.py`：鉴权、64 KiB 限制、`bind` 原子启用、`pending` 三态过滤、`200` 幂等完整返回、停机信号到达时同时有 HTTP 提交 + QQ 指令 + 长时发送的 15 秒收口行为。
 2. **真实环境联调（M1 最小探测 / M2 收发）**：
    - 仅在维护者指定的测试单聊和测试群验收。M1 已完成部分协议探测；按维护者要求，其余开发先完成，Token 实际续期、完整服务收发与关系事件等真号项目留待维护者统一验证。

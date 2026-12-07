@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -88,7 +89,8 @@ class Delivery:
             self._blocked[key] = started + self.settings.target_send_interval_sec
         try:
             result = await self.api.send_message(
-                TargetType(task["target_type"]), task["target_openid"], task["content"],
+                TargetType(task["target_type"]), task["target_openid"],
+                json.loads(task["payload_json"]) if task.get("payload_json") else task["content"],
                 mode=MessageMode(task["mode"]), source_msg_id=task["source_msg_id"],
                 expires_at=datetime.fromisoformat(task["expires_at"]),
             )

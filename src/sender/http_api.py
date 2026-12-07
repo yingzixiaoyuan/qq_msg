@@ -11,12 +11,13 @@ from uuid import uuid4
 from aiohttp import web
 
 from .config import LocalSettings
+from .message_content import normalize_message
 from .qq_gateway import QQGateway
 from .storage import OperationError, Repository, Storage
 from .targets import ALIAS_HELP, valid_alias
 
 log = logging.getLogger(__name__)
-_REQUEST_LIMIT = 16 * 1024
+_REQUEST_LIMIT = 64 * 1024
 _MAX_OPENIDS = 100
 
 
@@ -30,7 +31,7 @@ def _alias(alias) -> str:
     return alias
 
 
-async def _body(request: web.Request, *fields: str) -> dict:
+async def _body(request: web.Request, *fields: str, flexible: bool = False) -> dict:
     if request.content_length is not None and request.content_length > _REQUEST_LIMIT:
         raise web.HTTPRequestEntityTooLarge(max_size=_REQUEST_LIMIT, actual_size=request.content_length)
     try:
@@ -41,7 +42,7 @@ async def _body(request: web.Request, *fields: str) -> dict:
         body = json.loads(raw)
     except (ValueError, RecursionError):
         raise invalid("请求体须为 JSON 对象") from None
-    if not isinstance(body, dict) or set(body) != set(fields):
+    if not isinstance(body, dict) or (not flexible and set(body) != set(fields)):
         raise invalid("请求字段无效")
     return body
 
@@ -64,7 +65,7 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
         except TimeoutError:
             error = OperationError(408, "REQUEST_TIMEOUT", "读取请求超时")
         except web.HTTPRequestEntityTooLarge:
-            error = OperationError(413, "PAYLOAD_TOO_LARGE", "请求体超过 16 KiB")
+            error = OperationError(413, "PAYLOAD_TOO_LARGE", "请求体超过 64 KiB")
         except web.HTTPException as exc:
             code = "NOT_FOUND" if exc.status == 404 else "HTTP_ERROR"
             error = OperationError(exc.status, code, "请求路径或方法无效")
@@ -135,19 +136,17 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
                 re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) is None for value in openids
             ):
                 raise invalid("openid 须为 1–100 个单聊标识，每个由 1–128 个字母、数字、下划线或连字符组成")
-        fields = ("text",) if openids is not None else ("target", "text")
-        body = await _body(request, *fields)
-        text = body["text"]
-        if not isinstance(text, str) or not text.strip() or len(text) > 2000:
-            raise invalid("text 须为 1–2000 个字符且包含非空白内容")
+        body = await _body(request, flexible=True)
+        if openids is None:
+            alias = _alias(body.pop("target", None))
         try:
-            text.encode("utf-8")
-        except UnicodeError:
-            raise invalid("text 含有无效 Unicode 字符") from None
+            text = normalize_message(body)
+        except ValueError as exc:
+            raise invalid(str(exc)) from None
         if openids is not None:
             code, result = await storage.call(Repository.enqueue_openids, openids, text, key, datetime.now(UTC), allows)
         else:
-            code, result = await storage.call(Repository.enqueue, _alias(body["target"]), text, key,
+            code, result = await storage.call(Repository.enqueue, alias, text, key,
                                               datetime.now(UTC), allows)
         if code == 429:
             raise OperationError(429, "QUEUE_FULL", "待发送队列已满")
@@ -156,11 +155,23 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
     async def message(request):
         return web.json_response(await storage.call(Repository.message, request.match_info["id"]))
 
+    async def interactions(request):
+        if set(request.query) - {"after", "limit"} or any(len(request.query.getall(k)) != 1 for k in request.query):
+            raise invalid("仅支持 after 和 limit 查询参数")
+        after, limit = request.query.get("after", "0"), request.query.get("limit", "100")
+        if not re.fullmatch(r"[0-9]{1,18}", after) or not re.fullmatch(r"[0-9]{1,3}", limit):
+            raise invalid("after 须为非负整数，limit 须为 1–100")
+        after, limit = int(after), int(limit)
+        if not 1 <= limit <= 100:
+            raise invalid("limit 须为 1–100")
+        items = await storage.call(Repository.interactions, after, limit)
+        return web.json_response({"items": items, "next_after": items[-1]["seq"] if items else after})
+
     app = web.Application(client_max_size=_REQUEST_LIMIT + 1, middlewares=[guard])
     app.add_routes([
         web.get("/health/live", live), web.get("/health/ready", ready), web.get("/v1/status", status),
         web.get("/v1/targets", targets), web.post("/v1/targets/bind", bind),
         web.patch("/v1/targets/{alias}", enable), web.post("/v1/messages", enqueue),
-        web.get("/v1/messages/{id}", message),
+        web.get("/v1/messages/{id}", message), web.get("/v1/interactions", interactions),
     ])
     return app

@@ -78,3 +78,14 @@ class QQEvent:
         if self.timestamp is None:
             return None
         return min(self.timestamp, now) + REPLY_TTL
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class QQInteraction:
+    id: str
+    interaction_type: int
+    target_type: TargetType
+    target_openid: str
+    user_openid: str | None
+    button_id: str | None
+    button_data: str | None

@@ -1,6 +1,6 @@
 # Sender
 
-Sender 使用 Python 和 `aiohttp` 直连 QQ 机器人 OpenAPI v2 与 WebSocket。服务处理单聊和群 @ 的 `/ping`、`/help`，支持单聊 `/bind` 自助绑定，通过本地 HTTP 按别名单发或按多个 OpenID 批量发送文本通知，使用 SQLite 保存绑定、发送队列和结果。
+Sender 使用 Python 和 `aiohttp` 直连 QQ 机器人 OpenAPI v2 与 WebSocket。服务处理单聊和群 @ 的 `/ping`、`/help`，支持单聊 `/bind` 自助绑定，通过本地 HTTP 按别名单发或按多个 OpenID 批量发送文本、Markdown、图片、语音、视频、文件和图文卡片，支持消息按钮，使用 SQLite 保存绑定、发送队列和结果。
 
 参见[需求](doc/requirements.md)、[技术设计](doc/design.md)和[首版交付记录](doc/delivery-status.md)。
 
@@ -62,9 +62,18 @@ curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
   --json '{"text":"任务完成"}'
 ```
 
-也支持 `?openid=OPENID_A,OPENID_B`；仅一个接收人时写 `?openid=OPENID_A`。`--json` 自动使用 POST 并设置 JSON 请求头。填真实单聊 OpenID，可从管理接口 `GET /v1/targets` 查询（按管理密钥配置鉴权）；此参数不接受 QQ 号别名或群标识。接收人须已绑定且启用，每次最多 100 个，重复标识只投递一次。正文只含 `text`，返回 `{"items":[{"openid":"...","id":"msg_...","status":"queued"},...]}`。
+也支持 `?openid=OPENID_A,OPENID_B`；仅一个接收人时写 `?openid=OPENID_A`。`--json` 自动使用 POST 并设置 JSON 请求头。填真实单聊 OpenID，可从管理接口 `GET /v1/targets` 查询（按管理密钥配置鉴权）；此参数不接受 QQ 号别名或群标识。接收人须已绑定且启用，每次最多 100 个，重复标识只投递一次。普通文本正文只需 `text`；其他类型使用下述内容字段。返回 `{"items":[{"openid":"...","id":"msg_...","status":"queued"},...]}`。
 
 所有接收人校验通过且队列有足够容量才整批入队；QQ 投递结果按人独立查询。默认每次 POST 都创建新通知，同样内容也可重复发送。详见[批量接口说明](doc/batch-messages.md)。
+
+### 发送媒体、Markdown、卡片和按钮
+
+```sh
+curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
+  --json '{"type":"image","url":"https://example.com/photo.jpg"}'
+```
+
+`type` 支持 `text`、`markdown`、`image`、`voice`、`video`、`file`、`card`；正文可附 `keyboard` 提供链接、指令或回调按钮。媒体传公网 URL，QQ Token 获取、上传和投递均由后端处理。旧文本请求保持兼容，群消息仍按别名发送。点击回调由后端应答并保存，通过 `GET /v1/interactions` 轮询读取。完整字段、各类型示例及限制见[消息类型与按钮](doc/message-types.md)。
 
 ### 调用方如何判断结果
 
@@ -80,7 +89,7 @@ curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
 
 使用本机进程管理器时，将项目目录设为工作目录，用 Conda `sender` 环境中 `sender` 的绝对路径执行 `sender serve --env-file /absolute/path/sender.env`。设置失败重启间隔和适当的重试上限，停止信号使用 `SIGTERM`，留出至少 15 秒。进程管理器可检查 `GET /health/live` 和 `GET /health/ready`，详细状态通过管理接口查询。退出期间可能错过新的 QQ 事件，本地队列只恢复已经入库的任务。
 
-迁移时停止旧服务，备份并复制 `sender.db`，若还存在 `sender.db-wal`、`sender.db-shm`，将配套文件一并复制。新机器重新安装 Conda 环境和项目，单独传输配置并更新 `SENDER_DATA_DIR`，使用同一 AppID 启动。若配置了 QQ 出口 IP 白名单，也要更新。核对绑定、任务和 `ready` 后再切换本机调用方。当前使用 SQLite v2，首次打开 v1 库时自动生成同目录 `sender.db.v1-*.bak` 备份，并在事务中增加批次表；其他不兼容版本会保留原库并报错。旧代码不能读取 v2 库；若要回退，先停止新实例，核对并保留升级后新增任务，再使用升级前备份，不直接覆盖正在使用的数据库。
+迁移时停止旧服务，备份并复制 `sender.db`，若还存在 `sender.db-wal`、`sender.db-shm`，将配套文件一并复制。新机器重新安装 Conda 环境和项目，单独传输配置并更新 `SENDER_DATA_DIR`，使用同一 AppID 启动。若配置了 QQ 出口 IP 白名单，也要更新。核对绑定、任务和 `ready` 后再切换本机调用方。当前使用 SQLite v3，首次打开 v1/v2 库时自动生成同目录 `sender.db.v1-*.bak` 或 `sender.db.v2-*.bak` 备份，并在事务中升级，保留绑定和原有任务；其他不兼容版本会保留原库并报错。旧代码不能读取 v3 库；若要回退，先停止新实例，核对并保留升级后新增任务，再使用升级前备份，不直接覆盖正在使用的数据库。
 
 ## 真实账号联调（仅在获得授权后执行）
 

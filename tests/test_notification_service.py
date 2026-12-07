@@ -140,7 +140,7 @@ async def test_notification_http_cli_and_restart(serve, qq_mock, tmp_path, unuse
                 assert state["attempts"] == 1
                 if final == "failed":
                     assert state["error_category"] == "permission" and state["qq_err_code"] == 40034105
-            for data, code in (({"target": "me", "text": "x" * 20_000}, 413),
+            for data, code in (({"target": "me", "text": "x" * 70_000}, 413),
                                ({"target": "me", "text": "x" * 2001}, 422),
                                ({"target": "me", "text": " \n "}, 422)):
                 await request(client, "POST", "/v1/messages", json=data, expected=code,

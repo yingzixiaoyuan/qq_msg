@@ -11,10 +11,12 @@ from typing import Any
 import aiohttp
 from aiohttp.connector import NEEDS_CLEANUP_CLOSED
 
-from .models import ConnectionState, GatewayDiscoveryError, QQAuthPermanentError, QQAuthTransientError, QQEvent
+from .models import (
+    ConnectionState, GatewayDiscoveryError, QQAuthPermanentError, QQAuthTransientError, QQEvent, QQInteraction,
+)
 from .qq_api import QQApi
 from .qq_auth import QQAuth
-from .qq_events import IncompleteDispatch, identifier, parse_dispatch
+from .qq_events import IncompleteDispatch, identifier, parse_dispatch, parse_interaction
 
 log = logging.getLogger(__name__)
 _INTENTS = 1 << 25
@@ -67,6 +69,7 @@ class QQGateway:
         api: QQApi,
         on_event: Callable[[QQEvent], Awaitable[None]],
         *,
+        on_interaction: Callable[[QQInteraction], Awaitable[None]] | None = None,
         on_incomplete: Callable[[IncompleteDispatch], None] | None = None,
         connect_timeout: float = 15.0,
         handshake_timeout: float = 15.0,
@@ -75,6 +78,7 @@ class QQGateway:
         self._auth = auth
         self._api = api
         self._on_event = on_event
+        self._on_interaction = on_interaction
         self._on_incomplete = on_incomplete
         self._connect_timeout = connect_timeout
         self._handshake_timeout = handshake_timeout
@@ -177,7 +181,7 @@ class QQGateway:
             if resuming:
                 handshake.update(session_id=self.session_id, seq=self.acked_seq)
             else:
-                handshake.update(intents=_INTENTS, shard=[0, 1])
+                handshake.update(intents=_INTENTS | ((1 << 26) if self._on_interaction else 0), shard=[0, 1])
             async with asyncio.timeout(self._handshake_timeout):
                 await ws.send_json({"op": 6 if resuming else 2, "d": handshake})
             hb = _Heartbeat(milliseconds / 1000)
@@ -274,6 +278,10 @@ class QQGateway:
         # RESUME may replay events before RESUMED. Stay at the last committed
         # sequence if any callback fails, rather than skipping the failed event.
         try:
+            interaction = parse_interaction(frame) if self._on_interaction else None
+            if interaction is not None:
+                await self._on_interaction(interaction)
+                self.last_event_at = datetime.now(UTC).isoformat()
             event = parse_dispatch(frame, on_incomplete=self._on_incomplete)
             if event is not None:
                 await self._on_event(event)

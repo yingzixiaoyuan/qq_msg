@@ -16,7 +16,7 @@ from .config import Settings
 from .delivery import Delivery, maintain
 from .http_api import create_http
 from .logging_setup import service_log
-from .models import ConfigError, QQAuthPermanentError, QQEvent, TargetType
+from .models import ConfigError, QQAuthPermanentError, QQEvent, QQInteraction, TargetType
 from .qq_api import QQApi
 from .qq_auth import QQAuth
 from .qq_gateway import QQGateway, qq_client_session
@@ -91,7 +91,17 @@ async def _run(
             now = datetime.now(UTC)
             await storage.call(Repository.receive, event, router.create_reply(event, now), now)
 
-    gateway = QQGateway(session, auth, api, on_event)
+    async def on_interaction(event: QQInteraction) -> None:
+        if stop.is_set():
+            return
+        inserted = await storage.call(Repository.receive_interaction, event, datetime.now(UTC))
+        if inserted:
+            status = await api.acknowledge_interaction(
+                event.id, code=0 if allows(event.target_type, event.target_openid) else 4,
+            )
+            await storage.call(Repository.finish_interaction, event.id, status)
+
+    gateway = QQGateway(session, auth, api, on_event, on_interaction=on_interaction)
     delivery = Delivery(settings, storage, gateway, api, stop, allows=allows)
 
     async def refresh_tokens() -> None:
