@@ -82,6 +82,8 @@ QQ 号在这里是自行填写的本地别名，服务不验证号码归属。�
 curl 'http://127.0.0.1:8765/v1/messages?target=me' --json '{"text":"任务完成"}'
 ```
 
+`--json` 自动使用 POST，并设置 JSON 请求头，无需另外指定 `-X POST` 或 `Content-Type`；需要 curl 7.82.0 或更新版本。接收对象放在 URL，消息内容放在 JSON body。
+
 接单后返回 HTTP `202`：
 
 ```json
@@ -109,8 +111,7 @@ conda run -n sender sender --env-file .envrc targets list
 将示例中的 `OPENID_A`、`OPENID_B` 替换为真实、已绑定且启用的单聊 OpenID：
 
 ```sh
-curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
-  --json '{"text":"任务完成"}'
+curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' --json '{"text":"任务完成"}'
 ```
 
 也支持 `?openid=OPENID_A,OPENID_B`；只发给一个人时使用 `?openid=OPENID_A`。使用 query 时，正文不再传 `target`。
@@ -146,29 +147,26 @@ curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
 
 ### 直接测试 Markdown
 
-项目提供[测试消息 JSON](examples/markdown-message.json)。完成 `/bind me` 后，在项目根目录执行下面的一行命令；若绑定的是 QQ 号别名，将 URL 中的 `me` 换成该别名：
+完成 `/bind me` 后，直接复制下面的一行命令。若绑定的是 QQ 号别名，将 URL 中的 `me` 换成该别名：
 
 ```sh
-curl 'http://127.0.0.1:8765/v1/messages?target=me' -H 'Content-Type: application/json' --data-binary @examples/markdown-message.json
+curl 'http://127.0.0.1:8765/v1/messages?target=me' --json '{"type":"markdown","text":"# Markdown 测试\n\n**这是加粗文字**\n\n*这是斜体文字*\n\n- 第一项\n- 第二项\n\n> 这是一段引用"}'
 ```
 
-测试内容包括标题、加粗、斜体、列表和引用。`--data-binary` 读取文件中的 JSON，避免粘贴多行文本时破坏引号或换行转义。JSON 字符串内的换行应写为 `\n`，不要在双引号内部直接插入真实换行。
+也可以在项目根目录读取[同一条测试消息 JSON](examples/markdown-message.json)：
+
+```sh
+curl 'http://127.0.0.1:8765/v1/messages?target=me' --json @examples/markdown-message.json
+```
+
+测试内容包括标题、加粗、斜体、列表和引用。两种写法都会把 JSON 放入请求体。JSON 字符串内的换行写为 `\n`，不要在双引号内部直接插入真实换行。
 
 ## 按钮与点击回调
 
 在消息正文附加 `keyboard`。例如，发送一个“确认”按钮：
 
 ```sh
-curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A' \
-  --json '{
-    "type":"markdown",
-    "text":"任务完成，请确认。",
-    "keyboard":{"content":{"rows":[{"buttons":[{
-      "id":"confirm",
-      "render_data":{"label":"确认","style":1},
-      "action":{"type":1,"permission":{"type":2},"data":"confirm:job-123"}
-    }]}]}}
-  }'
+curl 'http://127.0.0.1:8765/v1/messages?target=me' --json '{"type":"markdown","text":"任务完成，请确认。","keyboard":{"content":{"rows":[{"buttons":[{"id":"confirm","render_data":{"label":"确认","style":1},"action":{"type":1,"permission":{"type":2},"data":"confirm:job-123"}}]}]}}}'
 ```
 
 | `action.type` | 动作 | `data` 示例 |
@@ -244,9 +242,7 @@ sender --env-file .envrc message get msg_实际任务ID
 默认每次 POST 都创建新通知，相同正文也可重复发送。需要对同一次通知重试去重时，才增加可选请求头：
 
 ```sh
-curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A' \
-  -H 'Idempotency-Key: backup-20261207-001' \
-  --json '{"text":"备份完成"}'
+curl 'http://127.0.0.1:8765/v1/messages?target=me' -H 'Idempotency-Key: backup-20261207-001' --json '{"text":"备份完成"}'
 ```
 
 相同键、相同接收对象和完整内容返回原任务 `200`，不重复发送；同键改内容返回 `409`。不同通知使用不同键。未提供键时，后端生成新键并放在响应头 `Idempotency-Key` 中；不带原键重新 POST 会创建新通知。
