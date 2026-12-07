@@ -619,8 +619,9 @@ stateDiagram-v2
    - OpenID 模式在同一事务检查每个人和整批容量（保留回复预留量），创建独立消息任务及批次记录。`202` 返回 `{"items":[{"openid":"A","id":"msg_...","status":"queued"},...]}`；相同幂等键重试返回 `200` 和每个原任务当前元数据。接收人按 OpenID 排序输出。单个 OpenID 也使用 `items` 格式。
    - OpenID 模式的 `request_hash` 使用规范化 JSON `{"openids":sorted(set(openids)),"text":text}` 的 SHA-256。别名单发与批量共享请求键空间；跨模式复用或正文/接收人集合改变返回 `409`。批量入队不保证所有 QQ 投递同时成功，结果逐个任务查询。完整示例见[批量接口说明](batch-messages.md)。
    - 富消息沿用上述哈希算法，但将 `text` 替换为完整规范化内容字段；`type:text` 规范化为省略 `type`，保持旧文本重试兼容。
-   - 未提供 OpenID query 时按别名单发，以下为文本示例；其他类型见[消息类型与按钮](message-types.md)：
-   - 请求：`{"target": "me", "text": "..."}`（`text` 为字符串、去除前后空白后非空、长度 ≤ 2000 Unicode 字符，不截断）。
+   - 别名单发使用 URL query `?target=me`，每次只能一个别名，支持单聊及群聊；不能与 `openid` 混用，也不能同时在 body 中指定 `target`。缺失、空值、重复 `target` 或非法别名返回 `422`。
+   - 请求：`POST /v1/messages?target=me` + `{"text": "..."}`（`text` 为字符串、去除前后空白后非空、长度 ≤ 2000 Unicode 字符，不截断）。
+   - 为兼容已部署调用方，无 query 时仍接受旧正文 `target` 形式；旧、新形式按相同逻辑内容计算哈希，原键重试返回原任务。CLI 和文档统一使用 URL 参数。
    - `request_hash` 计算：`SHA-256(json.dumps({"target": target, "text": text}, ensure_ascii=False, separators=(",", ":"), sort_keys=True))`。
    - 响应：
      - 首次入队：`202` `{"id": "msg_...", "status": "queued"}`

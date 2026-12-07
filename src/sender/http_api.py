@@ -127,8 +127,11 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
         if keys and (len(keys) != 1 or not re.fullmatch(r"[!-~]{1,128}", keys[0])):
             raise invalid("Idempotency-Key 须为 1–128 个可见 ASCII 字符")
         key = keys[0] if keys else f"auto_{uuid4().hex}"
-        if set(request.query) - {"openid"}:
-            raise invalid("发送接口仅支持 openid 查询参数")
+        if set(request.query) - {"openid", "target"}:
+            raise invalid("发送接口仅支持 target 或 openid 查询参数")
+        aliases = request.query.getall("target", [])
+        if aliases and (len(aliases) != 1 or "openid" in request.query):
+            raise invalid("target 只能指定一个别名，不能与 openid 混用")
         openids = None
         if "openid" in request.query:
             openids = [value for part in request.query.getall("openid") for value in part.split(",")]
@@ -137,7 +140,10 @@ def create_http(settings: LocalSettings, storage: Storage, gateway: QQGateway,
             ):
                 raise invalid("openid 须为 1–100 个单聊标识，每个由 1–128 个字母、数字、下划线或连字符组成")
         body = await _body(request, flexible=True)
-        if openids is None:
+        if aliases:
+            alias = _alias(aliases[0])
+        elif openids is None:
+            # Keep requests from clients predating the query form retryable.
             alias = _alias(body.pop("target", None))
         try:
             text = normalize_message(body)

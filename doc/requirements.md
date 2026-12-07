@@ -143,7 +143,7 @@ QQ API 使用 `user_openid`、`group_openid`，不能把普通 QQ 号或群号�
 
 本机程序通过统一接口请求向已绑定对象发送文本、Markdown、媒体和图文卡片，可附加按钮。
 
-- 按别名发送时正文指定一个 `target`；按单聊 OpenID 发送时通过 URL query `openid=A&openid=B` 或 `openid=A,B` 指定 1–100 个接收人，正文传消息内容，重复 OpenID 去重。所有对象须已绑定且启用，群对象仍用别名单发。
+- 按别名发送时 URL query 指定一个 `target`；按单聊 OpenID 发送时通过 URL query `openid=A&openid=B` 或 `openid=A,B` 指定 1–100 个接收人，正文传消息内容，重复 OpenID 去重。所有对象须已绑定且启用，群对象仍用别名单发。
 - 批量请求先检查整组对象和队列容量，在同一事务内全部入队；任一对象不可用或容量不足时整批拒绝。入队后的 QQ 投递分别成功或失败，返回每个接收人的任务 ID。
 - 支持文本 `msg_type=0`、Markdown `2`、图片/语音/视频/文件 `7`、图文卡片 `8`；媒体由后端按收件人上传，回调按钮由服务应答并持久化供业务读取。
 - 文本必须非空，应用层暂定不超过 2000 个 Unicode 字符；这是本项目的保守上限，不宣称是 QQ 的平台上限。
@@ -231,11 +231,10 @@ QQ API 使用 `user_openid`、`group_openid`，不能把普通 QQ 号或群号�
 通知请求示例：
 
 ```http
-POST /v1/messages
+POST /v1/messages?target=me
 Content-Type: application/json
 
 {
-  "target": "me",
   "text": "备份任务已完成，共处理 128 个文件。"
 }
 ```

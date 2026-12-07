@@ -117,6 +117,7 @@ async def test_batch_checks_every_recipient_before_queueing(batch_api):
 
 @pytest.mark.parametrize(("query", "body", "recipients"), [
     ("", {"target": "user-a", "text": "same notice"}, 1),
+    ("?target=user-a", {"text": "same notice"}, 1),
     ("?openid=user-a,user-b", {"text": "same notice"}, 2),
 ])
 async def test_simple_posts_get_distinct_tasks_and_optional_retry_key(batch_api, query, body, recipients):
@@ -265,3 +266,32 @@ async def test_failed_v1_upgrade_rolls_back_original_database(tmp_path, monkeypa
         assert db.execute("SELECT version FROM schema_version").fetchall() == [(1,)]
         assert db.execute("SELECT name FROM sqlite_master WHERE name='partial_migration'").fetchall() == []
         assert db.execute("SELECT content FROM messages WHERE id=?", (task_id,)).fetchone()[0] == "pending"
+
+
+@pytest.mark.parametrize("query,body", [
+    ("?target=", {"text": "notice"}),
+    ("?target=user-a&target=user-b", {"text": "notice"}),
+    ("?target=user-a&target=user-a", {"text": "notice"}),
+    ("?target=user-a,user-b", {"text": "notice"}),
+    ("?target=user-a&openid=user-a", {"text": "notice"}),
+    ("?target=user-a&other=x", {"text": "notice"}),
+    ("?target=user-a", {"target": "user-a", "text": "notice"}),
+    ("?target=bad%2Falias", {"text": "notice"}),
+])
+async def test_target_query_rejects_ambiguous_recipients(batch_api, query, body):
+    storage, client, _ = batch_api
+    await post(client, query, body=body, expected=422)
+    assert (await storage.call(Repository.status))["queue"]["queued"] == 0
+
+
+async def test_target_query_reuses_legacy_request_key_and_checks_availability(batch_api):
+    storage, client, now = batch_api
+    original = await post(client, "", body={"target": "user-a", "text": "notice"})
+    retried = await post(client, "?target=user-a", expected=200)
+    assert retried["id"] == original["id"]
+    await post(client, "?target=user-b", expected=409)
+    await post(client, "?target=user-a", body={"text": "different"}, expected=409)
+    await post(client, "?target=missing", key="missing", expected=404)
+    await storage.call(Repository.enable, "user-a", False, now)
+    await post(client, "?target=user-a", key="disabled", expected=403)
+    assert (await post(client, "?target=user-a", expected=200))["id"] == original["id"]

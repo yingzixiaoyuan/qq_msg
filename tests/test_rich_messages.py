@@ -65,7 +65,7 @@ async def test_http_queue_and_qq_payload_for_every_type(serve, qq_mock, tmp_path
     async with Storage(settings, Event()) as storage, qq_client_session() as session:
         await add_target(storage, now, "recipient", scene=scene)
         local = await serve(create_http(LocalSettings(), storage, SimpleNamespace(), asyncio.Event(), allows=allow))
-        async with session.post(local.qq_api_base_url + "/v1/messages", json={"target": "recipient", **body}) as response:
+        async with session.post(local.qq_api_base_url + "/v1/messages?target=recipient", json=body) as response:
             assert response.status == 202, await response.text()
             task_id = (await response.json())["id"]
         task = await storage.call(Repository.claim, now + timedelta(seconds=1), 10, True, {}, 0, 0, allow)

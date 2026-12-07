@@ -114,7 +114,7 @@ class Repository:
             return target, "绑定失败：别名已被占用，请换一个。"
         else:
             target = self._set_binding(target["id"], alias, at)
-        return target, f"绑定成功：{alias}\n发送通知时将 target 设为 {alias}。"
+        return target, f"绑定成功：{alias}\n发送通知时使用 /v1/messages?target={alias}。"
 
     def enable(self, alias: str, enabled: bool, now: datetime) -> dict:
         with self._write(admitting=True):

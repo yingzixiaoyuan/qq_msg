@@ -192,8 +192,8 @@ async def test_chat_bind_then_http_send_survives_migration(serve, qq_mock, tmp_p
                                           lambda code, data: code == 200 and len(data["items"]) == 1)
             assert rows["items"][0]["alias"] == "123456789"
             assert rows["items"][0]["openid"] == "user"
-            sent = await request(client, "POST", "/v1/messages", expected=202,
-                                 json={"target": "123456789", "text": "first notice"})
+            sent = await request(client, "POST", "/v1/messages?target=123456789", expected=202,
+                                 json={"text": "first notice"})
             await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
             cli_sent = await cli(client_env, "send", "--target", "123456789", "--text", "CLI notice")
             delivered = await wait_for_request(client, f"/v1/messages/{cli_sent['id']}", lambda _, data: data["status"] == "sent")
@@ -203,12 +203,12 @@ async def test_chat_bind_then_http_send_survives_migration(serve, qq_mock, tmp_p
         shutil.copy2(tmp_path / "sender.db", migrated / "sender.db")
         async with running(replace(settings, data_dir=migrated)):
             await wait_for_request(client, "/health/ready", lambda code, _: code == 200)
-            sent = await request(client, "POST", "/v1/messages", expected=202,
-                                 json={"target": "123456789", "text": "second notice"})
+            sent = await request(client, "POST", "/v1/messages?target=123456789", expected=202,
+                                 json={"text": "second notice"})
             await wait_for_request(client, f"/v1/messages/{sent['id']}", lambda _, data: data["status"] == "sent")
     assert posts == [
         ("/v2/users/user/messages", {"msg_type": 0, "msg_id": "private-msg-2", "msg_seq": 1,
-                                     "content": "绑定成功：123456789\n发送通知时将 target 设为 123456789。"}),
+                                     "content": "绑定成功：123456789\n发送通知时使用 /v1/messages?target=123456789。"}),
         ("/v2/users/user/messages", {"msg_type": 0, "content": "first notice"}),
         ("/v2/users/user/messages", {"msg_type": 0, "content": "CLI notice"}),
         ("/v2/users/user/messages", {"msg_type": 0, "content": "second notice"}),
@@ -388,3 +388,19 @@ async def test_rate_limited_target_keeps_fifo_without_blocking_other_target(serv
             assert sent["attempts"] == attempts
     assert [text for text, _ in calls] == ["first", "other", "first", "second"]
     assert calls[2][1] - calls[0][1] >= 1
+
+
+async def test_cli_send_places_target_in_url_and_only_content_in_body(serve, tmp_path):
+    received = []
+
+    async def enqueue(request):
+        received.append((list(request.query.items()), await request.json()))
+        return web.json_response({"id": "msg_mock", "status": "queued"}, status=202)
+
+    app = web.Application()
+    app.router.add_post('/v1/messages', enqueue)
+    settings = await serve(app)
+    env_file = tmp_path / 'client.env'
+    env_file.write_text(f'SENDER_PORT={settings.qq_api_base_url.rsplit(":", 1)[1]}\n')
+    assert (await cli(env_file, 'send', '--target', '123456789', '--text', 'notice'))['id'] == 'msg_mock'
+    assert received == [([('target', '123456789')], {'text': 'notice'})]

@@ -35,7 +35,7 @@ curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
 - 显式键须为 1–128 个可见 ASCII 字符；空键或重复请求头返回 `422`。与别名单发共享当前 AppID 的幂等键空间，不能用同一个键在两种模式间切换。
 - 重试查询在目标状态校验前执行，因此目标后来被停用，仍可用原键取回原批次。发送前会再次检查目标状态。
 
-原有 `POST /v1/messages` + `{"target":"me","text":"任务完成"}` 和 CLI 单发继续使用原响应格式；群通知继续按别名单发。
+按别名单发使用 `POST /v1/messages?target=me` + `{"text":"任务完成"}`，返回单个任务 `id`。群通知使用 `?target=群别名`。`target` 一次只能指定一个别名，不能与 `openid` 混用；CLI 单发也使用 URL 参数。
 
 ## 持久化与升级
 

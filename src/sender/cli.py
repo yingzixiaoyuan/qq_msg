@@ -116,8 +116,10 @@ async def _run_client(args: argparse.Namespace) -> int:
             raise ConfigError("无效的任务 ID")
         path = f"/v1/messages/{quote(args.message_id, safe='')}"
     elif args.command == "send":
-        path = "/v1/messages"
-        method, body = "POST", {"target": args.target, "text": args.text}
+        if not valid_alias(args.target):
+            raise ConfigError("无效的接收对象别名")
+        path = f"/v1/messages?target={quote(args.target, safe='')}"
+        method, body = "POST", {"text": args.text}
         if args.key is not None:
             if not 1 <= len(args.key) <= 128 or not all("!" <= c <= "~" for c in args.key):
                 raise ConfigError("幂等键须为 1–128 个可见 ASCII 字符")

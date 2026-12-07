@@ -1,6 +1,6 @@
 # 消息类型与按钮
 
-所有类型都使用 `POST /v1/messages`，QQ Token 由后端自动获取和续期，调用方无需 Token，也不必提供 `Idempotency-Key`。URL 里用一个或多个已绑定、启用的单聊 OpenID；群聊通过正文 `target` 指定已绑定群别名。
+所有类型都使用 `POST /v1/messages`，QQ Token 由后端自动获取和续期，调用方无需 Token，也不必提供 `Idempotency-Key`。URL 通过 `?target=别名` 指定一个已绑定的单聊或群聊，或通过 `?openid=A&openid=B` 指定一个或多个已绑定、启用的单聊 OpenID。body 仅放消息内容；`target` 与 `openid` 不能混用。
 
 ```sh
 curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
@@ -27,11 +27,10 @@ curl 'http://127.0.0.1:8765/v1/messages?openid=OPENID_A&openid=OPENID_B' \
 
 Markdown 可嵌入公网图片和链接，例如 `![图](https://example.com/photo.jpg)`；可设置 `"force_verify_image_resource":true`，要求 QQ 图片转存失败时不发送这条 Markdown。个人认证机器人也可使用自定义 Markdown，无需申请模板。
 
-通过别名单发（含群聊）只需加上 `target` 并移除 URL 中的 `openid`：
+通过别名单发（含群聊）使用 URL 参数 `target`：
 
 ```sh
-curl 'http://127.0.0.1:8765/v1/messages' \
-  --json '{"target":"ops_group","type":"markdown","text":"# 发布完成\n版本 **1.2.3**"}'
+curl 'http://127.0.0.1:8765/v1/messages?target=ops_group' --json '{"type":"markdown","text":"# 发布完成\n版本 **1.2.3**"}'
 ```
 
 QQ 对格式、大小、主动发送权限和频次作最终校验。官方富媒体说明给出的图片/语音软限是 20 MB，视频 30 MB，普通文件及所有类型硬限是 200 MB；超过软限可能降级成普通文件。各官方页面列出的图片和语音格式不完全一致，Sender 不按 URL 扩展名拒绝请求，也不自动转码；以平台实际回执为准。
